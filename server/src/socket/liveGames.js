@@ -6,12 +6,16 @@ import { toGame } from './broadcast.js';
 import { createClock, clockSnapshot, flagged, msUntilFlag, pressClock, stopClock } from './clock.js';
 import { detectOutcome, timeoutOutcome, winFor, other, RESULTS, END_REASONS } from './outcome.js';
 import { env } from '../config/env.js';
+import { withGameLock } from './gameLock.js';
 
 // Server-authoritative live game state. applyMove() is the ONLY way a live game's position changes.
 //
 // moveNo contract: the client sends the number of plies already played (0 for White's first move).
 // It must equal the server's ply count, otherwise the move is STALE_MOVE (protects against
 // double-sends and moves made from an out-of-date board). game:moved carries the new ply count.
+//
+// Concurrency: socket actions (game.handlers.js) and the flag/abort timers all run through
+// withGameLock, so actions on one game never interleave, even while a move waits on I/O.
 
 export const STATUS = { ACTIVE: 'ACTIVE', FINISHED: 'FINISHED', ABORTED: 'ABORTED' };
 
@@ -26,6 +30,15 @@ let gameEndHandler = null;
 export function setGameEndHandler(fn) {
   if (fn !== null && typeof fn !== 'function') throw new Error('Game end handler must be a function');
   gameEndHandler = fn;
+}
+
+// Game Logic hook: persist each move before it becomes official. Receives
+// { gameId, ply, san, uci, fen, by, timeLeftMs, at, clocks } and may return a Promise.
+// If it throws/rejects, the move is rejected (INTERNAL) and the game is left unchanged.
+let moveHandler = null;
+export function setMoveHandler(fn) {
+  if (fn !== null && typeof fn !== 'function') throw new Error('Move handler must be a function');
+  moveHandler = fn;
 }
 
 /**
@@ -52,6 +65,7 @@ export function startLiveGame({
       white: white == null ? null : String(white),
       black: black == null ? null : String(black),
       chess: fen ? new Chess(fen) : new Chess(),
+      firstTurn: null, // side to move at ply 0 (set below)
       initialFen: fen ?? null, // null = standard start position
       moves: [], // { san, uci, fen, by, timeLeftMs, at }
       status: STATUS.ACTIVE,
@@ -66,6 +80,7 @@ export function startLiveGame({
       ratingDelta: null,
       startedAt: Date.now(),
     };
+    game.firstTurn = game.chess.turn();
     games.set(id, game);
     scheduleAbort(game);
   }
@@ -150,11 +165,16 @@ function scheduleAbort(game) {
   if (game.status !== STATUS.ACTIVE || game.moves.length >= 2 || !(game.abortWindowMs > 0)) return;
 
   const plyAtSchedule = game.moves.length;
-  game.abortTimer = setTimeout(() => {
-    if (game.status === STATUS.ACTIVE && game.moves.length === plyAtSchedule) {
-      endGame(game, { result: null, reason: END_REASONS.ABORTED, status: STATUS.ABORTED });
-    }
+  const timer = setTimeout(() => {
+    // Queued behind any in-flight action; re-checked once it gets the lock.
+    withGameLock(game.gameId, () => {
+      if (game.abortTimer !== timer) return; // rescheduled or cleared meanwhile
+      if (game.status === STATUS.ACTIVE && game.moves.length === plyAtSchedule) {
+        endGame(game, { result: null, reason: END_REASONS.ABORTED, status: STATUS.ABORTED });
+      }
+    });
   }, game.abortWindowMs);
+  game.abortTimer = timer;
   game.abortTimer.unref?.();
 }
 
@@ -176,12 +196,16 @@ function scheduleFlag(game) {
   const ms = game.clock && msUntilFlag(game.clock, Date.now());
   if (ms === null || ms === undefined || game.status !== STATUS.ACTIVE) return;
 
-  game.flagTimer = setTimeout(() => {
-    const now = Date.now();
-    if (game.status !== STATUS.ACTIVE) return;
-    if (flagged(game.clock, now)) endOnTimeout(game, now);
-    else scheduleFlag(game); // fired a little early; try again
+  const timer = setTimeout(() => {
+    // Queued behind any in-flight action (e.g. a move being saved); re-checked once it gets the lock.
+    withGameLock(game.gameId, () => {
+      if (game.flagTimer !== timer || game.status !== STATUS.ACTIVE) return; // superseded
+      const now = Date.now();
+      if (flagged(game.clock, now)) endOnTimeout(game, now);
+      else scheduleFlag(game); // fired a little early; try again
+    });
   }, ms + 1);
+  game.flagTimer = timer;
   game.flagTimer.unref?.();
 }
 
@@ -223,36 +247,70 @@ function findLegalMove(chess, from, to, promotion) {
   return { from, to, ...(promotion ? { promotion } : {}) };
 }
 
+// Side to move at a given ply, from the starting side and ply parity.
+const turnAt = (game, ply) => (ply % 2 === 0 ? game.firstTurn : other(game.firstTurn));
+
 /**
  * Engine `move` action. ctx comes from the socket guard: the sender is already known
  * to be an authenticated player of this game with colour ctx.colour.
+ *
+ * Runs under the per-game lock. Everything is validated and computed on copies first, then the
+ * optional move handler (persistence) is awaited, and only then is the live game updated. So a
+ * failed save changes nothing, and snapshots taken during the save show the pre-move state.
  */
-export function applyMove({ gameId, colour, uci, promotion, moveNo }) {
+export async function applyMove({ gameId, colour, uci, promotion, moveNo }) {
   // Server time only. A flag that fell before this event ends the game, whoever sent it.
   const { game, now } = activeGame(gameId);
-
   const { chess } = game;
-  if (colour !== chess.turn()) throw new SocketError(ERROR_CODES.NOT_YOUR_TURN, 'Not your turn');
-  if (moveNo !== game.moves.length) {
-    throw new SocketError(ERROR_CODES.STALE_MOVE, `Expected moveNo ${game.moves.length}`);
-  }
+  const ply = game.moves.length;
 
-  const move = chess.move(findLegalMove(chess, uci.slice(0, 2), uci.slice(2, 4), promotion));
-
-  if (game.clock) {
-    pressClock(game.clock, colour, now);
-    scheduleFlag(game);
+  // Stale-action protection (moveNo = plies the client had seen):
+  //  ahead of the server            -> STALE_MOVE (client state is corrupt; resync)
+  //  numbered for the other side    -> NOT_YOUR_TURN (e.g. both players sent at once)
+  //  old ply from the right side    -> STALE_MOVE (duplicate send, out-of-date tab)
+  if (moveNo > ply) throw new SocketError(ERROR_CODES.STALE_MOVE, `Expected moveNo ${ply}`);
+  if (colour !== turnAt(game, moveNo)) {
+    throw new SocketError(ERROR_CODES.NOT_YOUR_TURN, 'Not your turn');
   }
-  const clocks = game.clock ? clockSnapshot(game.clock, now) : null;
+  if (moveNo < ply) throw new SocketError(ERROR_CODES.STALE_MOVE, `Expected moveNo ${ply}`);
+
+  // Compute the move on a scratch board and a copy of the clock.
+  const legal = findLegalMove(chess, uci.slice(0, 2), uci.slice(2, 4), promotion);
+  const move = new Chess(chess.fen()).move(legal);
+  const nextClock = game.clock ? { ...game.clock } : null;
+  if (nextClock) pressClock(nextClock, colour, now);
+  const clocks = nextClock ? clockSnapshot(nextClock, now) : null;
 
   const record = {
     san: move.san,
     uci: move.lan,
-    fen: chess.fen(),
+    fen: move.after,
     by: colour,
     timeLeftMs: clocks ? clocks[colour] : null,
     at: now,
   };
+
+  if (moveHandler) {
+    try {
+      await moveHandler({ gameId: game.gameId, ply, ...record, clocks });
+    } catch (err) {
+      console.error(`[game] move handler failed for ${game.gameId} ply ${ply}:`, err);
+      throw new SocketError(ERROR_CODES.INTERNAL, 'Could not save move');
+    }
+    // Only actions under the lock can end a game, but removeLiveGame() may have run meanwhile.
+    if (game.status !== STATUS.ACTIVE || getLiveGame(game.gameId) !== game) {
+      throw new SocketError(ERROR_CODES.GAME_OVER, 'Game is over');
+    }
+  }
+
+  // Commit. The mover was charged up to `now` (when the move arrived); the opponent's clock starts
+  // only now that the move is official and broadcast, so save latency is charged to nobody.
+  const committedAt = Date.now();
+  chess.move(legal);
+  if (game.clock) {
+    Object.assign(game.clock, nextClock, { lastMoveAt: committedAt });
+    scheduleFlag(game);
+  }
   game.moves.push(record);
   // A move by the player who received a draw offer declines it.
   if (game.drawOffer && game.drawOffer !== colour) game.drawOffer = null;
@@ -266,13 +324,13 @@ export function applyMove({ gameId, colour, uci, promotion, moveNo }) {
     clocks,
     turn: chess.turn(),
     moveNo: game.moves.length,
-    serverTs: now,
+    serverTs: committedAt, // clocks are valid at this time (the opponent's starts running here)
   };
   toGame(game.gameId, EVENTS.GAME_MOVED, payload);
 
   // Checkmate / stalemate / repetition / 50-move / insufficient material. game:over follows game:moved.
   const outcome = detectOutcome(chess);
-  if (outcome) endGame(game, outcome, now);
+  if (outcome) endGame(game, outcome, committedAt);
   return payload;
 }
 

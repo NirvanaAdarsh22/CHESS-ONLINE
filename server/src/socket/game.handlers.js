@@ -5,6 +5,7 @@ import { playerJoined, playerLeft, presenceOf } from './presence.js';
 import { requireUser } from './auth.js';
 import { getGameEngine } from './gameEngine.js';
 import { getGameState } from './liveGames.js';
+import { withGameLock } from './gameLock.js';
 
 const GAME_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
@@ -145,7 +146,8 @@ export function registerGameHandlers(socket) {
       (payload) => {
         const ctx = playerContext(socket, payload);
         const extra = parseExtra ? parseExtra(payload) : {};
-        return getGameEngine()[action]({ ...ctx, ...extra });
+        // One action at a time per game; validation above needs no lock.
+        return withGameLock(ctx.gameId, () => getGameEngine()[action]({ ...ctx, ...extra }));
       },
       gameOpts,
     );
