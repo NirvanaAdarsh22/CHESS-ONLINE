@@ -288,19 +288,45 @@ async function ensureInitialized() {
 }
 
 function applyUciOptions(options = {}) {
+  const raw = options && typeof options === 'object' ? options : {};
+
+  // Reset sticky strength/MultiPV options to defaults when omitted so Play vs AI
+  // difficulty settings never leak into subsequent Game Review evaluations.
+  const desired = {
+    ...DEFAULT_UCI_OPTIONS,
+    ...raw,
+  };
+
+  if (desired.skillLevel !== undefined && desired.skillLevel !== null) {
+    const skill = Number(desired.skillLevel);
+    if (!Number.isInteger(skill) || skill < 0 || skill > 20) {
+      throw Object.assign(new Error('Skill Level must be an integer between 0 and 20.'), {
+        code: 'INVALID_OPTION',
+      });
+    }
+    desired.skillLevel = skill;
+  }
+
+  desired.limitStrength = Boolean(desired.limitStrength);
+
+  if (desired.limitStrength && desired.uciElo !== undefined && desired.uciElo !== null) {
+    const elo = Number(desired.uciElo);
+    if (!Number.isFinite(elo) || elo < 1320 || elo > 3190) {
+      throw Object.assign(new Error('UCI_Elo must be between 1320 and 3190 for Stockfish 19.'), {
+        code: 'INVALID_OPTION',
+      });
+    }
+    desired.uciElo = Math.round(elo);
+  } else {
+    delete desired.uciElo;
+  }
+
   const optionMap = {
     skillLevel: 'Skill Level',
     limitStrength: 'UCI_LimitStrength',
     uciElo: 'UCI_Elo',
     multiPv: 'MultiPV',
     hashMb: 'Hash',
-  };
-
-  // Reset sticky strength/MultiPV options to defaults when omitted so Play vs AI
-  // difficulty settings never leak into subsequent Game Review evaluations.
-  const desired = {
-    ...DEFAULT_UCI_OPTIONS,
-    ...(options && typeof options === 'object' ? options : {}),
   };
 
   for (const [key, uciName] of Object.entries(optionMap)) {

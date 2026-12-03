@@ -169,7 +169,7 @@ export class StockfishClient {
   async analyzePosition(
     fen,
     {
-      depth = 12,
+      depth,
       movetimeMs,
       nodes,
       moves,
@@ -179,9 +179,16 @@ export class StockfishClient {
       timeoutMs = DEFAULT_TIMEOUT_MS,
     } = {},
   ) {
+    const resolvedDepth =
+      depth !== undefined
+        ? depth
+        : movetimeMs === undefined && nodes === undefined
+          ? 12
+          : undefined;
+
     return this.#sendRequest(
       'search',
-      { fen, moves, depth, movetimeMs, nodes, newGame, options },
+      { fen, moves, depth: resolvedDepth, movetimeMs, nodes, newGame, options },
       { onInfo, timeoutMs },
     );
   }

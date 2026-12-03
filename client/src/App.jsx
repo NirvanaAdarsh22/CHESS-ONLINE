@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { api } from './lib/api.js';
 import { socket } from './lib/socket.js';
 import { stockfish } from './lib/stockfish.js';
+import { AI_LEVELS, getAiLevelConfig, getMoveForLevel } from './lib/aiLevels.js';
 
-const DEFAULT_TEST_FEN = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3';
+const DEFAULT_TEST_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 // Foundation page: shows that the client can reach the API, socket, and Stockfish worker.
 // Replace with real routes/pages as features are built.
@@ -16,9 +17,12 @@ export default function App() {
   const [engineError, setEngineError] = useState('');
   const [fen, setFen] = useState(DEFAULT_TEST_FEN);
   const [depth, setDepth] = useState(12);
+  const [selectedLevel, setSelectedLevel] = useState(4);
   const [liveInfo, setLiveInfo] = useState(null);
   const [engineResult, setEngineResult] = useState(null);
   const [uiClicks, setUiClicks] = useState(0);
+
+  const selectedLevelConfig = getAiLevelConfig(selectedLevel);
 
   useEffect(() => {
     api('/health').then(setHealth).catch((err) => setHealthError(err.message));
@@ -67,6 +71,20 @@ export default function App() {
     }
   }
 
+  async function handleAnalyzeByLevel() {
+    setEngineError('');
+    setEngineResult(null);
+    setLiveInfo(null);
+    try {
+      const result = await getMoveForLevel(fen, selectedLevel, {
+        onInfo: (info) => setLiveInfo(info),
+      });
+      setEngineResult(result);
+    } catch (err) {
+      setEngineError(err.message);
+    }
+  }
+
   function handleStop() {
     stockfish.stop().catch((err) => setEngineError(err.message));
   }
@@ -102,6 +120,27 @@ export default function App() {
           />
         </label>
         <div className="controls">
+          <label className="level-field">
+            <span>AI Level</span>
+            <select
+              aria-label="AI Level"
+              value={selectedLevel}
+              onChange={(e) => setSelectedLevel(Number(e.target.value))}
+            >
+              {AI_LEVELS.map((cfg) => (
+                <option key={cfg.level} value={cfg.level}>
+                  Level {cfg.level} ({cfg.name})
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={handleAnalyzeByLevel}
+            disabled={engineStatus === 'loading' || engineStatus === 'thinking'}
+          >
+            {engineStatus === 'thinking' ? 'Thinking...' : `Get Move (Level ${selectedLevel})`}
+          </button>
           <label className="depth-field">
             <span>Depth</span>
             <input
@@ -131,6 +170,15 @@ export default function App() {
           </button>
         </div>
 
+        <p className="muted">
+          Selected level: Level {selectedLevelConfig.level} — {selectedLevelConfig.name} (Skill{' '}
+          {selectedLevelConfig.skillLevel},{' '}
+          {selectedLevelConfig.searchLimit.type === 'movetime'
+            ? `${selectedLevelConfig.searchLimit.value} ms`
+            : `depth ${selectedLevelConfig.searchLimit.value}`}
+          )
+        </p>
+
         {engineError && <p className="error-text">Error: {engineError}</p>}
 
         {engineStatus === 'thinking' && liveInfo && (
@@ -141,6 +189,15 @@ export default function App() {
 
         {engineResult && (
           <ul className="status">
+            {engineResult.level != null && (
+              <li>
+                AI Level: {engineResult.level} ({engineResult.levelName}) — Skill{' '}
+                {engineResult.appliedConfig.skillLevel},{' '}
+                {engineResult.appliedConfig.searchLimit.type === 'movetime'
+                  ? `movetime ${engineResult.appliedConfig.searchLimit.value} ms`
+                  : `depth ${engineResult.appliedConfig.searchLimit.value}`}
+              </li>
+            )}
             <li>Best move: {engineResult.bestMove ?? '(none)'}</li>
             <li>Ponder: {engineResult.ponder ?? '-'}</li>
             <li>Evaluation (side to move): {formatScore(engineResult.evaluation)}</li>
