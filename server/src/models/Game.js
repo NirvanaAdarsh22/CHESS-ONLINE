@@ -14,6 +14,7 @@ export const END_REASONS = [
   'FIFTY_MOVE',
   'INSUFFICIENT',
   'AGREEMENT',
+  'ABANDONED', // opponent disconnected past the reconnect grace period; win claimed (realtime)
   'ABORT',
 ];
 
