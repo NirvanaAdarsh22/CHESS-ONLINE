@@ -1,6 +1,7 @@
 import { Server } from 'socket.io';
 import { env } from '../config/env.js';
-import { EVENTS } from './events.js';
+import { EVENTS, userRoom } from './events.js';
+import { socketAuth } from './auth.js';
 
 let io = null;
 
@@ -24,8 +25,12 @@ export function initSocket(httpServer) {
     maxHttpBufferSize: 1e5, // 100 KB; game payloads are tiny
   });
 
+  io.use(socketAuth);
+
   io.on('connection', (socket) => {
-    console.log(`[socket] connected ${socket.id}`);
+    const { userId } = socket.data;
+    if (userId) socket.join(userRoom(userId));
+    console.log(`[socket] connected ${socket.id} (${userId ? `user ${userId}` : 'guest'})`);
 
     for (const register of handlerModules) register(socket, io);
 

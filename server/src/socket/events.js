@@ -43,3 +43,6 @@ export const ERROR_CODES = {
 
 // Room name for a game; players and spectators of a game share it.
 export const gameRoom = (gameId) => `game:${gameId}`;
+
+// Personal room joined by every authenticated socket of a user (all tabs), e.g. for match:found.
+export const userRoom = (userId) => `user:${userId}`;
