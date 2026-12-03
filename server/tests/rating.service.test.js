@@ -286,6 +286,8 @@ test('applyGameRatings rolls back standalone partial writes on failure so retrie
 
   // Also test partial failure between white and black UserModel updates
   const userSchema = new mongoose.Schema({
+    username: String,
+    email: String,
     ratings: {
       bullet: { type: Number, default: 1200 },
       blitz: { type: Number, default: 1200 },
@@ -301,8 +303,20 @@ test('applyGameRatings rolls back standalone partial writes on failure so retrie
   });
   const TestUser = mongoose.models.User || mongoose.model('User', userSchema);
   await TestUser.create([
-    { _id: whiteId, ratings: { blitz: 1200 }, stats: { blitz: { wins: 0, losses: 0, draws: 0 } } },
-    { _id: blackId, ratings: { blitz: 1260 }, stats: { blitz: { wins: 0, losses: 0, draws: 0 } } },
+    {
+      _id: whiteId,
+      username: `w_${whiteId}`,
+      email: `w_${whiteId}@test.local`,
+      ratings: { blitz: 1200 },
+      stats: { blitz: { wins: 0, losses: 0, draws: 0 } },
+    },
+    {
+      _id: blackId,
+      username: `b_${blackId}`,
+      email: `b_${blackId}@test.local`,
+      ratings: { blitz: 1260 },
+      stats: { blitz: { wins: 0, losses: 0, draws: 0 } },
+    },
   ]);
 
   const origUpdateOne = TestUser.updateOne.bind(TestUser);
