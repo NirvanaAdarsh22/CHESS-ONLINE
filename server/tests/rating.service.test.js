@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import Game from '../src/models/Game.js';
+import RatingHistory from '../src/models/RatingHistory.js';
 import {
   GameServiceError,
   createGame,
@@ -14,6 +15,8 @@ import {
   calculateExpectedScore,
   calculateMatchRatings,
   isGameEligibleForRating,
+  applyGameRatings,
+  getUserRatingHistory,
 } from '../src/services/rating.service.js';
 
 const TEST_DB_URI = 'mongodb://127.0.0.1:27017/chess-arena-test';
@@ -25,6 +28,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdGameIds.length > 0) {
+    await RatingHistory.deleteMany({ gameId: { $in: createdGameIds } });
     await Game.deleteMany({ _id: { $in: createdGameIds } });
   }
   await mongoose.disconnect();
@@ -121,4 +125,86 @@ test('isGameEligibleForRating rejects unfinished, casual, and AI games', async (
     eligible: false,
     reason: 'GAME_NOT_FINISHED',
   });
+});
+
+test('applyGameRatings updates game deltas, creates RatingHistory once, and is safe on repeated or concurrent calls', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  const game = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    rated: true,
+    mode: 'MATCHMAKING',
+    ratingBefore: { w: 1200, b: 1260 },
+    initialStatus: 'ACTIVE',
+  });
+  createdGameIds.push(game._id);
+
+  await finishGame(game._id, { result: '1-0', endReason: 'CHECKMATE' });
+
+  let userHookCalls = 0;
+  let lastHookPayload = null;
+  const updateUsers = async (payload) => {
+    userHookCalls += 1;
+    lastHookPayload = payload;
+  };
+
+  // Concurrent calls to applyGameRatings for the same game
+  const [r1, r2] = await Promise.all([
+    applyGameRatings(game._id, { updateUsers }),
+    applyGameRatings(game._id, { updateUsers }),
+  ]);
+
+  const appliedResults = [r1, r2].filter((r) => r.applied === true);
+  const skippedResults = [r1, r2].filter((r) => r.alreadyRated === true);
+  assert.equal(appliedResults.length, 1);
+  assert.equal(skippedResults.length, 1);
+  assert.equal(userHookCalls, 1);
+
+  assert.deepEqual(appliedResults[0].ratingAfter, { w: 1219, b: 1241 });
+  assert.deepEqual(appliedResults[0].ratingDelta, { w: 19, b: -19 });
+  assert.equal(lastHookPayload.category, 'blitz');
+  assert.equal(lastHookPayload.white.ratingAfter, 1219);
+  assert.equal(lastHookPayload.black.ratingAfter, 1241);
+
+  // Subsequent sequential retry is also a safe no-op
+  const r3 = await applyGameRatings(game._id, { updateUsers });
+  assert.equal(r3.applied, false);
+  assert.equal(r3.alreadyRated, true);
+  assert.equal(userHookCalls, 1);
+
+  const savedGame = await Game.findById(game._id);
+  assert.deepEqual(savedGame.ratingDelta.toObject(), { w: 19, b: -19 });
+
+  const whiteHistory = await getUserRatingHistory(whiteId, { category: 'blitz' });
+  const blackHistory = await getUserRatingHistory(blackId, { category: 'blitz' });
+  assert.equal(whiteHistory.length, 1);
+  assert.equal(blackHistory.length, 1);
+  assert.equal(whiteHistory[0].rating, 1219);
+  assert.equal(blackHistory[0].rating, 1241);
+});
+
+test('applyGameRatings does not apply ratings to ineligible games', async () => {
+  const u1 = new mongoose.Types.ObjectId();
+  const u2 = new mongoose.Types.ObjectId();
+
+  const casual = await createGame({
+    white: u1,
+    black: u2,
+    timeControl: '10+0',
+    rated: false,
+    mode: 'CHALLENGE',
+    initialStatus: 'ACTIVE',
+  });
+  createdGameIds.push(casual._id);
+  await finishGame(casual._id, { result: '0-1', endReason: 'RESIGN' });
+
+  const res = await applyGameRatings(casual._id);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, 'GAME_UNRATED');
+
+  const historyCount = await RatingHistory.countDocuments({ gameId: casual._id });
+  assert.equal(historyCount, 0);
 });

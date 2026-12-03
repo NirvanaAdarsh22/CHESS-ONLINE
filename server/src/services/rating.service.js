@@ -1,3 +1,6 @@
+import mongoose from 'mongoose';
+import Game from '../models/Game.js';
+import RatingHistory from '../models/RatingHistory.js';
 import { GameServiceError } from './game.service.js';
 
 export const DEFAULT_RATING = 1200;
@@ -8,6 +11,39 @@ const SCORE_BY_RESULT = Object.freeze({
   '0-1': Object.freeze({ w: 0, b: 1 }),
   '½-½': Object.freeze({ w: 0.5, b: 0.5 }),
 });
+
+const OBJECT_ID_HEX_RE = /^[a-fA-F0-9]{24}$/;
+
+function normalizeObjectId(value, fieldName) {
+  if (value instanceof mongoose.Types.ObjectId) {
+    return value.toString();
+  }
+  if (typeof value === 'string' && OBJECT_ID_HEX_RE.test(value)) {
+    return value.toLowerCase();
+  }
+  throw new GameServiceError(
+    'VALIDATION_ERROR',
+    `${fieldName} must be a valid ObjectId`,
+    400
+  );
+}
+
+function isStandaloneTransactionError(err) {
+  let cur = err;
+  while (cur) {
+    const msg = cur.message || '';
+    if (
+      cur.code === 20 ||
+      msg.includes('Transaction numbers are only allowed on a replica set') ||
+      msg.includes('does not support retryable writes') ||
+      msg.includes('replica set')
+    ) {
+      return true;
+    }
+    cur = cur.originalError || cur.cause || null;
+  }
+  return false;
+}
 
 /**
  * Expected score for player A against player B per SPEC.md Elo formula.
@@ -83,4 +119,241 @@ export function isGameEligibleForRating(game) {
     return { eligible: false, reason: 'MISSING_OR_INVALID_RESULT' };
   }
   return { eligible: true };
+}
+
+function hasRecordedRatingDelta(game) {
+  return (
+    typeof game?.ratingDelta?.w === 'number' &&
+    typeof game?.ratingDelta?.b === 'number'
+  );
+}
+
+async function resolveStartingRatings(game, explicitRatings, session) {
+  const category = game.timeControl?.category;
+  let w = explicitRatings?.w ?? game.ratingBefore?.w ?? null;
+  let b = explicitRatings?.b ?? game.ratingBefore?.b ?? null;
+
+  const UserModel = mongoose.models.User;
+  if ((w === null || b === null) && UserModel && category) {
+    const queryOptions = session ? { session } : {};
+    const [whiteUser, blackUser] = await Promise.all([
+      w === null ? UserModel.findById(game.white, `ratings.${category}`, queryOptions) : null,
+      b === null ? UserModel.findById(game.black, `ratings.${category}`, queryOptions) : null,
+    ]);
+    if (w === null) w = whiteUser?.ratings?.[category] ?? DEFAULT_RATING;
+    if (b === null) b = blackUser?.ratings?.[category] ?? DEFAULT_RATING;
+  }
+
+  return {
+    w: Number.isFinite(w) ? w : DEFAULT_RATING,
+    b: Number.isFinite(b) ? b : DEFAULT_RATING,
+  };
+}
+
+async function persistRatingChanges({
+  game,
+  calc,
+  at,
+  updateUsers,
+  session = null,
+}) {
+  const queryOpts = session ? { session, returnDocument: 'after' } : { returnDocument: 'after' };
+  const updatedGame = await Game.findOneAndUpdate(
+    {
+      _id: game._id,
+      status: 'FINISHED',
+      rated: true,
+      'ratingDelta.w': null,
+      'ratingDelta.b': null,
+    },
+    {
+      $set: {
+        ratingBefore: calc.ratingBefore,
+        ratingDelta: calc.ratingDelta,
+      },
+    },
+    queryOpts
+  );
+
+  if (!updatedGame) {
+    return { applied: false, alreadyRated: true };
+  }
+
+  const category = game.timeControl.category;
+  const historyRows = [
+    {
+      userId: game.white,
+      category,
+      rating: calc.ratingAfter.w,
+      gameId: game._id,
+      at,
+    },
+    {
+      userId: game.black,
+      category,
+      rating: calc.ratingAfter.b,
+      gameId: game._id,
+      at,
+    },
+  ];
+
+  // Upsert by unique (gameId, userId) so retries remain idempotent.
+  for (const row of historyRows) {
+    await RatingHistory.updateOne(
+      { gameId: row.gameId, userId: row.userId },
+      { $setOnInsert: row },
+      { upsert: true, ...(session ? { session } : {}) }
+    );
+  }
+
+  if (typeof updateUsers === 'function') {
+    await updateUsers(
+      {
+        gameId: game._id.toString(),
+        category,
+        result: game.result,
+        white: {
+          userId: game.white.toString(),
+          ratingBefore: calc.ratingBefore.w,
+          ratingAfter: calc.ratingAfter.w,
+          ratingDelta: calc.ratingDelta.w,
+        },
+        black: {
+          userId: game.black.toString(),
+          ratingBefore: calc.ratingBefore.b,
+          ratingAfter: calc.ratingAfter.b,
+          ratingDelta: calc.ratingDelta.b,
+        },
+      },
+      session
+    );
+  } else if (mongoose.models.User) {
+    const UserModel = mongoose.models.User;
+    const wOutcome = game.result === '1-0' ? 'wins' : game.result === '0-1' ? 'losses' : 'draws';
+    const bOutcome = game.result === '0-1' ? 'wins' : game.result === '1-0' ? 'losses' : 'draws';
+    const sessionOpt = session ? { session } : {};
+
+    await Promise.all([
+      UserModel.updateOne(
+        { _id: game.white },
+        {
+          $set: { [`ratings.${category}`]: calc.ratingAfter.w },
+          $inc: { [`stats.${category}.${wOutcome}`]: 1 },
+        },
+        sessionOpt
+      ),
+      UserModel.updateOne(
+        { _id: game.black },
+        {
+          $set: { [`ratings.${category}`]: calc.ratingAfter.b },
+          $inc: { [`stats.${category}.${bOutcome}`]: 1 },
+        },
+        sessionOpt
+      ),
+    ]);
+  }
+
+  return { applied: true, alreadyRated: false, game: updatedGame };
+}
+
+/**
+ * Applies Elo rating updates and records RatingHistory entries for an eligible
+ * finished rated game. Safe to call multiple times on the same gameId.
+ */
+export async function applyGameRatings(
+  gameId,
+  { ratings, updateUsers, k = ELO_K, at = new Date() } = {}
+) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  const game = await Game.findById(id);
+  if (!game) {
+    throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+  }
+
+  if (hasRecordedRatingDelta(game)) {
+    return {
+      applied: false,
+      alreadyRated: true,
+      reason: 'ALREADY_RATED',
+      ratingBefore: { w: game.ratingBefore.w, b: game.ratingBefore.b },
+      ratingDelta: { w: game.ratingDelta.w, b: game.ratingDelta.b },
+    };
+  }
+
+  const eligibility = isGameEligibleForRating(game);
+  if (!eligibility.eligible) {
+    return {
+      applied: false,
+      alreadyRated: false,
+      reason: eligibility.reason,
+    };
+  }
+
+  const startRatings = await resolveStartingRatings(game, ratings, null);
+  const calc = calculateMatchRatings({
+    whiteRating: startRatings.w,
+    blackRating: startRatings.b,
+    result: game.result,
+    k,
+  });
+
+  let outcome;
+  const session = await mongoose.startSession();
+  try {
+    let txResult;
+    await session.withTransaction(async () => {
+      txResult = await persistRatingChanges({
+        game,
+        calc,
+        at,
+        updateUsers,
+        session,
+      });
+    });
+    outcome = txResult;
+  } catch (err) {
+    if (!isStandaloneTransactionError(err)) {
+      throw err;
+    }
+    outcome = await persistRatingChanges({
+      game,
+      calc,
+      at,
+      updateUsers,
+      session: null,
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  if (!outcome.applied) {
+    const latest = await Game.findById(id);
+    return {
+      applied: false,
+      alreadyRated: true,
+      reason: 'ALREADY_RATED',
+      ratingBefore: { w: latest?.ratingBefore?.w ?? null, b: latest?.ratingBefore?.b ?? null },
+      ratingDelta: { w: latest?.ratingDelta?.w ?? null, b: latest?.ratingDelta?.b ?? null },
+    };
+  }
+
+  return {
+    applied: true,
+    alreadyRated: false,
+    category: game.timeControl.category,
+    ratingBefore: calc.ratingBefore,
+    ratingAfter: calc.ratingAfter,
+    ratingDelta: calc.ratingDelta,
+  };
+}
+
+/**
+ * Lists chronological rating history entries for a user (optionally filtered
+ * by time-control category) for profile rating charts.
+ */
+export async function getUserRatingHistory(userId, { category } = {}) {
+  const id = normalizeObjectId(userId, 'userId');
+  const query = { userId: id };
+  if (category) query.category = category;
+  return RatingHistory.find(query).sort({ at: 1, _id: 1 }).lean();
 }
