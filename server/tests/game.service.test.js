@@ -14,6 +14,7 @@ import {
   isGamePlayer,
   toPublicGame,
   startGame,
+  applyMove,
   finishGame,
   resignGame,
   abortGame,
@@ -261,20 +262,167 @@ test('createGame infers omitted mode, supports CHALLENGE and AI white, and rejec
   );
 });
 
-test('startGame, finishGame, resignGame, and abortGame enforce valid state transitions', async () => {
+test('applyMove enforces status, ownership, turn, moveNo, legality, promotion, and concurrency lock', async () => {
   const whiteId = new mongoose.Types.ObjectId();
   const blackId = new mongoose.Types.ObjectId();
+  const outsiderId = new mongoose.Types.ObjectId();
 
-  const g1 = await createGame({
+  const created = await createGame({
     white: whiteId,
     black: blackId,
     timeControl: '3+2',
   });
-  createdIds.push(g1._id);
+  createdIds.push(created._id);
 
-  const active = await startGame(g1._id);
-  assert.equal(active.status, 'ACTIVE');
-  assert.ok(active.startedAt);
+  // WAITING game rejects moves until started
+  await assert.rejects(
+    () => applyMove(created._id, whiteId, 'e2e4', 0),
+    (err) => err instanceof GameServiceError && err.code === 'INVALID_STATE'
+  );
+
+  const started = await startGame(created._id);
+  assert.equal(started.status, 'ACTIVE');
+  assert.ok(started.startedAt);
+
+  // Spectator / outsider rejected
+  await assert.rejects(
+    () => applyMove(created._id, outsiderId, 'e2e4', 0),
+    (err) => err instanceof GameServiceError && err.code === 'NOT_A_PLAYER' && err.statusCode === 403
+  );
+
+  // Wrong turn rejected
+  await assert.rejects(
+    () => applyMove(created._id, blackId, 'e7e5', 0),
+    (err) => err instanceof GameServiceError && err.code === 'NOT_YOUR_TURN'
+  );
+
+  // Concurrent moves at the same ply: only one succeeds, second sees turn already changed
+  const [r1, r2] = await Promise.allSettled([
+    applyMove(created._id, whiteId, 'e2e4', 0),
+    applyMove(created._id, whiteId, 'd2d4', 0),
+  ]);
+  const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+  const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.code, 'NOT_YOUR_TURN');
+
+  const afterFirst = await getGameState(created._id);
+  assert.equal(afterFirst.moveCount, 1);
+  assert.equal(afterFirst.turn, 'b');
+
+  // Stale moveNo on current player's turn rejected
+  await assert.rejects(
+    () => applyMove(created._id, blackId, 'e7e5', 0),
+    (err) => err instanceof GameServiceError && err.code === 'STALE_MOVE'
+  );
+
+  // Illegal move rejected
+  await assert.rejects(
+    () => applyMove(created._id, blackId, 'e7e4', 1),
+    (err) => err instanceof GameServiceError && err.code === 'ILLEGAL_MOVE'
+  );
+
+  // Legal reply succeeds
+  const reply = await applyMove(created._id, blackId, 'e7e5', 1);
+  assert.equal(reply.move.san, 'e5');
+  assert.equal(reply.game.moveCount, 2);
+  assert.equal(reply.game.turn, 'w');
+});
+
+test('applyMove detects checkmate, threefold repetition, and pawn promotion', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  // 1) Fool's mate -> CHECKMATE (0-1)
+  const mateGame = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    initialStatus: 'ACTIVE',
+  });
+  createdIds.push(mateGame._id);
+
+  await applyMove(mateGame._id, whiteId, 'f2f3', 0);
+  await applyMove(mateGame._id, blackId, 'e7e5', 1);
+  await applyMove(mateGame._id, whiteId, 'g2g4', 2);
+  const mateRes = await applyMove(mateGame._id, blackId, 'd8h4', 3);
+
+  assert.equal(mateRes.game.status, 'FINISHED');
+  assert.equal(mateRes.game.result, '0-1');
+  assert.equal(mateRes.game.endReason, 'CHECKMATE');
+  assert.deepEqual(
+    { result: mateRes.gameOver.result, endReason: mateRes.gameOver.endReason },
+    { result: '0-1', endReason: 'CHECKMATE' }
+  );
+
+  // Moves after game end -> GAME_OVER
+  await assert.rejects(
+    () => applyMove(mateGame._id, whiteId, 'e2e4', 4),
+    (err) => err instanceof GameServiceError && err.code === 'GAME_OVER'
+  );
+
+  // 2) Threefold repetition -> REPETITION (½-½)
+  const repGame = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '5+0',
+    initialStatus: 'ACTIVE',
+  });
+  createdIds.push(repGame._id);
+
+  const repMoves = [
+    [whiteId, 'g1f3'],
+    [blackId, 'g8f6'],
+    [whiteId, 'f3g1'],
+    [blackId, 'f6g8'],
+    [whiteId, 'g1f3'],
+    [blackId, 'g8f6'],
+    [whiteId, 'f3g1'],
+    [blackId, 'f6g8'],
+  ];
+  let repOutcome = null;
+  for (let i = 0; i < repMoves.length; i += 1) {
+    repOutcome = await applyMove(repGame._id, repMoves[i][0], repMoves[i][1], i);
+  }
+  assert.equal(repOutcome.game.status, 'FINISHED');
+  assert.equal(repOutcome.game.result, '½-½');
+  assert.equal(repOutcome.game.endReason, 'REPETITION');
+
+  // 3) Promotion required on 8th rank and accepted with promotion piece
+  const promoGame = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '1+0',
+    initialStatus: 'ACTIVE',
+  });
+  createdIds.push(promoGame._id);
+  // Set up near-promotion FEN directly on doc for a clean 1-ply promotion check
+  await Game.updateOne(
+    { _id: promoGame._id },
+    { $set: { fen: '4k3/P7/8/8/8/8/8/4K3 w - - 0 1', turn: 'w' } }
+  );
+
+  await assert.rejects(
+    () => applyMove(promoGame._id, whiteId, 'a7a8', 0),
+    (err) => err instanceof GameServiceError && err.code === 'ILLEGAL_MOVE'
+  );
+  const promoRes = await applyMove(promoGame._id, whiteId, 'a7a8q', 0);
+  assert.equal(promoRes.move.san, 'a8=Q+');
+});
+
+test('finishGame, resignGame, and abortGame enforce valid state transitions', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  // Resign + prevent double finish
+  const g1 = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    initialStatus: 'ACTIVE',
+  });
+  createdIds.push(g1._id);
 
   const resigned = await resignGame(g1._id, whiteId);
   assert.equal(resigned.status, 'FINISHED');
@@ -284,6 +432,22 @@ test('startGame, finishGame, resignGame, and abortGame enforce valid state trans
   await assert.rejects(
     () => finishGame(g1._id, { result: '1-0', endReason: 'TIMEOUT' }),
     (err) => err instanceof GameServiceError && err.code === 'GAME_OVER'
+  );
+
+  // Abort allowed before move 2, rejected at >= 2 plies
+  const g2 = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    initialStatus: 'ACTIVE',
+  });
+  createdIds.push(g2._id);
+  await applyMove(g2._id, whiteId, 'e2e4', 0);
+  await applyMove(g2._id, blackId, 'e7e5', 1);
+
+  await assert.rejects(
+    () => abortGame(g2._id, { userId: whiteId }),
+    (err) => err instanceof GameServiceError && err.code === 'INVALID_STATE'
   );
 
   const g3 = await createGame({

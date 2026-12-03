@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { DEFAULT_POSITION } from 'chess.js';
+import { Chess, DEFAULT_POSITION } from 'chess.js';
 import Game, {
   END_REASONS,
   GAME_MODES,
@@ -17,6 +17,7 @@ export const TIME_CONTROLS = Object.freeze({
 });
 
 const OBJECT_ID_HEX_RE = /^[a-fA-F0-9]{24}$/;
+const UCI_RE = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/;
 const TERMINAL_STATUSES = new Set(['FINISHED', 'ABORTED', 'VOIDED']);
 
 // In-memory per-game mutex queue so concurrent move/finish operations on one
@@ -328,6 +329,71 @@ export async function getGameState(gameId) {
   return toPublicGame(game);
 }
 
+function resolveActorColor(game, userId) {
+  if (userId === 'AI') {
+    if (game.white === 'AI') return 'w';
+    if (game.black === 'AI') return 'b';
+    return null;
+  }
+  return getPlayerColor(game, userId);
+}
+
+function parseUciMove(uci, explicitPromotion) {
+  if (typeof uci !== 'string') {
+    throw new GameServiceError('ILLEGAL_MOVE', 'UCI move string is required', 400);
+  }
+  const match = UCI_RE.exec(uci.trim().toLowerCase());
+  if (!match) {
+    throw new GameServiceError('ILLEGAL_MOVE', `Invalid UCI move format: ${uci}`, 400);
+  }
+  const [, from, to, uciPromo] = match;
+  if (explicitPromotion && uciPromo && explicitPromotion !== uciPromo) {
+    throw new GameServiceError('ILLEGAL_MOVE', 'Conflicting promotion piece', 400);
+  }
+  const promotion = (uciPromo || explicitPromotion || undefined)?.toLowerCase();
+  if (promotion && !['q', 'r', 'b', 'n'].includes(promotion)) {
+    throw new GameServiceError('ILLEGAL_MOVE', `Invalid promotion piece: ${promotion}`, 400);
+  }
+  return { from, to, promotion };
+}
+
+function loadChessFromGame(game) {
+  if (Array.isArray(game.moves) && game.moves.length > 0) {
+    const chess = new Chess();
+    for (const move of game.moves) {
+      chess.move(move.san);
+    }
+    return chess;
+  }
+  return new Chess(game.fen || INITIAL_FEN);
+}
+
+/**
+ * Inspects a chess.js instance right after a legal move and returns the
+ * terminal game outcome if the move ended the game, or null otherwise.
+ */
+export function detectBoardEnd(chess, moverColor) {
+  if (chess.isCheckmate()) {
+    return {
+      result: moverColor === 'w' ? '1-0' : '0-1',
+      endReason: 'CHECKMATE',
+    };
+  }
+  if (chess.isStalemate()) {
+    return { result: '½-½', endReason: 'STALEMATE' };
+  }
+  if (chess.isThreefoldRepetition()) {
+    return { result: '½-½', endReason: 'REPETITION' };
+  }
+  if (chess.isInsufficientMaterial()) {
+    return { result: '½-½', endReason: 'INSUFFICIENT' };
+  }
+  if (chess.isDrawByFiftyMoves() || chess.isDraw()) {
+    return { result: '½-½', endReason: 'FIFTY_MOVE' };
+  }
+  return null;
+}
+
 /**
  * Transitions a WAITING game to ACTIVE when both players are ready.
  */
@@ -355,6 +421,138 @@ export async function startGame(gameId) {
       throw new GameServiceError('INVALID_STATE', 'Game could not be started', 409);
     }
     return toPublicGame(updated);
+  });
+}
+
+/**
+ * Server-authoritative move execution. Validates status, player ownership,
+ * turn order, expected ply (moveNo), and chess.js legality sequentially per
+ * gameId and persists atomically conditioned on the previous ply count.
+ */
+export async function applyMove(gameId, userId, uci, moveNo, options = {}) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  if (!Number.isInteger(moveNo) || moveNo < 0) {
+    throw new GameServiceError(
+      'VALIDATION_ERROR',
+      'moveNo must be a non-negative integer',
+      400
+    );
+  }
+
+  return withGameLock(id, async () => {
+    const game = await Game.findById(id);
+    if (!game) {
+      throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+    }
+
+    if (TERMINAL_STATUSES.has(game.status)) {
+      throw new GameServiceError('GAME_OVER', 'Game is already over', 409);
+    }
+    if (game.status !== 'ACTIVE') {
+      throw new GameServiceError(
+        'INVALID_STATE',
+        `Game is not active (status: ${game.status})`,
+        409
+      );
+    }
+
+    const actorColor = resolveActorColor(game, userId);
+    if (!actorColor) {
+      throw new GameServiceError(
+        'NOT_A_PLAYER',
+        'User is not a player in this game',
+        403
+      );
+    }
+
+    if (actorColor !== game.turn) {
+      throw new GameServiceError('NOT_YOUR_TURN', 'It is not your turn', 409);
+    }
+
+    const expectedPly = game.moves.length;
+    if (moveNo !== expectedPly) {
+      throw new GameServiceError(
+        'STALE_MOVE',
+        `Expected moveNo ${expectedPly}, got ${moveNo}`,
+        409
+      );
+    }
+
+    const { from, to, promotion } = parseUciMove(uci, options.promotion);
+    const chess = loadChessFromGame(game);
+
+    let executed;
+    try {
+      executed = chess.move({ from, to, ...(promotion ? { promotion } : {}) });
+    } catch {
+      executed = null;
+    }
+
+    if (!executed) {
+      throw new GameServiceError('ILLEGAL_MOVE', `Illegal move: ${uci}`, 400);
+    }
+
+    const now = new Date();
+    const nextFen = chess.fen();
+    const nextTurn = chess.turn();
+    const end = detectBoardEnd(chess, actorColor);
+    const normalizedUci = `${executed.from}${executed.to}${executed.promotion ?? ''}`;
+    const defaultTimeLeft = actorColor === 'w' ? game.clocks.wMs : game.clocks.bMs;
+    const timeLeftMs = Number.isFinite(options.timeLeftMs)
+      ? Math.max(0, options.timeLeftMs)
+      : defaultTimeLeft;
+
+    const moveEntry = {
+      san: executed.san,
+      uci: normalizedUci,
+      fen: nextFen,
+      by: actorColor,
+      timeLeftMs,
+      at: now,
+    };
+
+    const updateSet = {
+      fen: nextFen,
+      turn: nextTurn,
+      ...(end
+        ? {
+            status: 'FINISHED',
+            result: end.result,
+            endReason: end.endReason,
+            endedAt: now,
+          }
+        : {}),
+    };
+
+    const updated = await Game.findOneAndUpdate(
+      {
+        _id: game._id,
+        status: 'ACTIVE',
+        turn: actorColor,
+        [`moves.${expectedPly}`]: { $exists: false },
+      },
+      {
+        $push: { moves: moveEntry },
+        $set: updateSet,
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      throw new GameServiceError(
+        'STALE_MOVE',
+        'Concurrent move or state change rejected',
+        409
+      );
+    }
+
+    return {
+      game: toPublicGame(updated),
+      move: moveEntry,
+      gameOver: end
+        ? { result: end.result, endReason: end.endReason, endedAt: now }
+        : null,
+    };
   });
 }
 
