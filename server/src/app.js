@@ -3,6 +3,7 @@ import cors from 'cors';
 import { env } from './config/env.js';
 import healthRoutes from './routes/health.js';
 import analysisRoutes from './routes/analysis.js';
+import coachRoutes from './routes/coach.js';
 
 const app = express();
 
@@ -11,6 +12,7 @@ app.use(express.json());
 
 app.use('/api/health', healthRoutes);
 app.use('/api/v1', analysisRoutes);
+app.use('/api/v1', coachRoutes);
 // Feature routes are mounted here, e.g. app.use('/api/auth', authRoutes);
 
 app.use((req, res) => {

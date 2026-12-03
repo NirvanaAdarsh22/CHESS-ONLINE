@@ -11,4 +11,7 @@ export const env = {
   MONGODB_URI: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/chess-arena',
   JWT_SECRET: process.env.JWT_SECRET || 'dev-only-change-me',
   CLIENT_URL: process.env.CLIENT_URL || 'http://localhost:5173',
+  AI_API_KEY: process.env.AI_API_KEY || '',
+  AI_MODEL: process.env.AI_MODEL || 'gemini-2.5-flash',
+  AI_API_URL: process.env.AI_API_URL || '',
 };

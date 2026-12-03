@@ -15,13 +15,13 @@ export class AnalysisHttpError extends Error {
   }
 }
 
-function assertDbConnected() {
+export function assertDbConnected() {
   if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
     throw new AnalysisHttpError(503, 'DB_UNAVAILABLE', 'Database connection is unavailable.');
   }
 }
 
-async function findGameById(gameId) {
+export async function findGameById(gameId) {
   if (typeof gameId !== 'string' || !mongoose.Types.ObjectId.isValid(gameId)) {
     throw new AnalysisHttpError(400, 'INVALID_GAME_ID', 'Invalid game ID.');
   }
@@ -41,7 +41,7 @@ async function findGameById(gameId) {
   return game;
 }
 
-function assertGameAccess(game, user) {
+export function assertGameAccess(game, user) {
   if (!user?.id) {
     throw new AnalysisHttpError(401, 'UNAUTHORIZED', 'Authentication is required.');
   }
