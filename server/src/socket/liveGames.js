@@ -1,7 +1,7 @@
 import { Chess } from 'chess.js';
 import { EVENTS, ERROR_CODES } from './events.js';
 import { SocketError } from './utils.js';
-import { createGameRoom, getGameRoom } from './gameRooms.js';
+import { createGameRoom, getGameRoom, removeGameRoom } from './gameRooms.js';
 import { toGame } from './broadcast.js';
 import { createClock, clockSnapshot, flagged, msUntilFlag, pressClock, stopClock } from './clock.js';
 import { detectOutcome, timeoutOutcome, winFor, other, RESULTS, END_REASONS } from './outcome.js';
@@ -23,6 +23,10 @@ const games = new Map(); // gameId -> state
 
 // SPEC: after the opponent has been disconnected for more than 60 s, the connected player may claim the win.
 export const RECONNECT_GRACE_MS = 60000;
+
+// A finished game stays in memory this long so players/spectators can still get game:state
+// (result, rating delta). After that it is removed; clients load finished games via REST.
+export const FINISHED_TTL_MS = 10 * 60 * 1000;
 
 // Game Logic hook: persist the finished game and update ratings. Receives a summary
 // (see endGame) and may return { w, b } rating deltas (or a Promise of them) for game:over.
@@ -55,6 +59,7 @@ export function startLiveGame({
   timeControl,
   abortWindowMs = env.ABORT_WINDOW_MS,
   reconnectGraceMs = RECONNECT_GRACE_MS,
+  finishedTtlMs = FINISHED_TTL_MS,
 }) {
   const id = String(gameId);
   if (!games.has(id)) {
@@ -74,6 +79,8 @@ export function startLiveGame({
       abortWindowMs,
       abortTimer: null,
       reconnectGraceMs,
+      finishedTtlMs,
+      cleanupTimer: null,
       drawOffer: null, // colour with a pending draw offer
       result: null,
       endReason: null,
@@ -91,7 +98,10 @@ export const getLiveGame = (gameId) => games.get(String(gameId)) ?? null;
 
 export function removeLiveGame(gameId) {
   const game = getLiveGame(gameId);
-  if (game) clearTimers(game);
+  if (game) {
+    clearTimers(game);
+    clearTimeout(game.cleanupTimer);
+  }
   return games.delete(String(gameId));
 }
 
@@ -150,7 +160,20 @@ function endGame(game, { result, reason, status = STATUS.FINISHED }, now = Date.
         clocks,
         serverTs: now,
       });
+      scheduleCleanup(game);
     });
+}
+
+// Free memory for a finished game after finishedTtlMs (live game + room registry).
+function scheduleCleanup(game) {
+  // Negative/NaN or beyond setTimeout's max (~24.8 days, incl. Infinity) = keep forever.
+  if (!(game.finishedTtlMs >= 0) || game.finishedTtlMs > 2 ** 31 - 1) return;
+  game.cleanupTimer = setTimeout(() => {
+    if (getLiveGame(game.gameId) !== game) return; // already removed / replaced
+    removeLiveGame(game.gameId);
+    removeGameRoom(game.gameId);
+  }, game.finishedTtlMs);
+  game.cleanupTimer.unref?.();
 }
 
 function endOnTimeout(game, now) {
@@ -347,6 +370,8 @@ export function offerDraw({ gameId, colour }) {
   const { game, now } = activeGame(gameId);
   // Offering while the opponent's offer is pending means both agree.
   if (game.drawOffer === other(colour)) return acceptDraw({ gameId, colour });
+  // Repeating a pending offer is a no-op (no re-broadcast, so it can't be used to spam the opponent).
+  if (game.drawOffer === colour) return { offered: true };
   game.drawOffer = colour;
   toGame(game.gameId, EVENTS.GAME_DRAW_OFFERED, { gameId: game.gameId, by: colour, serverTs: now });
   return { offered: true };

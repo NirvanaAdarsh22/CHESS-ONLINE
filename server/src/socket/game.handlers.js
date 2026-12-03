@@ -11,6 +11,11 @@ const GAME_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 const PROMOTIONS = new Set(['q', 'r', 'b', 'n']);
 
+// Abuse limits per connection (read at call time, so they can be tuned in one place).
+//  rate: SPEC 10 moves/s; every other game event gets the same budget, counted per event.
+//  maxGamesPerSocket: a tab needs a handful of games at most (own game + a few spectated).
+export const LIMITS = { rate: { limit: 10, windowMs: 1000 }, maxGamesPerSocket: 10 };
+
 function parseGameId(payload) {
   const { gameId } = payload;
   if (typeof gameId !== 'string' || !GAME_ID_RE.test(gameId)) {
@@ -48,6 +53,11 @@ function playerContext(socket, payload) {
   const colour = roleOf(room, userId);
   if (colour === ROLES.SPECTATOR) {
     throw new SocketError(ERROR_CODES.FORBIDDEN, 'Only players can do that');
+  }
+  // The acting socket must be in the room: it then receives the resulting broadcasts, and
+  // presence (opponent:status / claim-win) reflects who is actually playing.
+  if (!socket.data.gameIds.has(gameId)) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Join the game first');
   }
   return { gameId, userId, colour, socketId: socket.id };
 }
@@ -88,7 +98,7 @@ function leave(socket, gameId) {
 
 export function registerGameHandlers(socket) {
   socket.data.gameIds = new Set();
-  const gameOpts = { errorEvent: EVENTS.GAME_ERROR };
+  const gameOpts = { errorEvent: EVENTS.GAME_ERROR, rateLimit: LIMITS.rate };
 
   // Players and spectators join the same room; role decides what they may do later.
   onEvent(
@@ -100,6 +110,13 @@ export function registerGameHandlers(socket) {
       if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
 
       const alreadyInRoom = room.sockets.has(socket.id);
+      if (!alreadyInRoom && !socket.data.gameIds.has(gameId)) {
+        // Forget games that were cleaned up since this socket joined them.
+        for (const id of socket.data.gameIds) if (!getGameRoom(id)) socket.data.gameIds.delete(id);
+        if (socket.data.gameIds.size >= LIMITS.maxGamesPerSocket) {
+          throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Too many games open on this connection');
+        }
+      }
       const wasConnected = isConnected(room, roleOf(room, socket.data.userId));
       const role = addSocket(room, socket.id, socket.data.userId);
       socket.join(gameRoom(gameId));
