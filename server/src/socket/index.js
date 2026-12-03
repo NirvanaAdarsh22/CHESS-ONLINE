@@ -2,6 +2,7 @@ import { Server } from 'socket.io';
 import { env } from '../config/env.js';
 import { EVENTS, userRoom } from './events.js';
 import { socketAuth } from './auth.js';
+import { registerGameHandlers } from './game.handlers.js';
 
 let io = null;
 
@@ -15,7 +16,7 @@ function registerSystemHandlers(socket) {
 
 // Feature handler modules: each is (socket, io) => void and registers its own events.
 // Owners add one import + one entry here (e.g. game handlers, queue handlers).
-const handlerModules = [registerSystemHandlers];
+const handlerModules = [registerSystemHandlers, registerGameHandlers];
 
 export function initSocket(httpServer) {
   if (io) return io;

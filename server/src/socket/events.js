@@ -13,6 +13,7 @@ export const EVENTS = {
 
   // Game (handlers owned by Realtime)
   GAME_JOIN: 'game:join',
+  GAME_LEAVE: 'game:leave',
   GAME_STATE: 'game:state',
   GAME_MOVE: 'game:move',
   GAME_MOVED: 'game:moved',
