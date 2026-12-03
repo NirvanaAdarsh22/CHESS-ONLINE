@@ -1,22 +1,80 @@
 import { useEffect, useState } from 'react';
 import { api } from './lib/api.js';
 import { socket } from './lib/socket.js';
+import { Navbar } from './components/Navbar.jsx';
+import { LobbyPage } from './pages/LobbyPage.jsx';
+import { PlaceholderPage } from './pages/PlaceholderPage.jsx';
 
-// Foundation page: shows that the client can reach the API and the socket server.
-// Replace with real routes/pages as features are built.
+const ROUTES = {
+  '/': { id: 'lobby' },
+  '/game': {
+    id: 'game',
+    title: 'Game Room',
+    description:
+      'Live board, server-authoritative clocks, move list, and in-game controls will live here.',
+  },
+  '/profile': {
+    id: 'profile',
+    title: 'Player Profile',
+    description:
+      'Category ratings, rating history, recent matches, and PGN export will live here.',
+  },
+  '/review': {
+    id: 'review',
+    title: 'Game Review',
+    description:
+      'Move-by-move engine evaluation, accuracy breakdown, and AI coaching will live here.',
+  },
+};
+
+function normalizePath(pathname) {
+  const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  return Object.hasOwn(ROUTES, clean) ? clean : '/';
+}
+
+function getConnectionBadge(health, healthError, socketStatus) {
+  if (healthError || socketStatus === 'error') {
+    return { tone: 'red', label: 'Offline' };
+  }
+  if (health?.status === 'ok' && socketStatus.startsWith('connected')) {
+    return { tone: 'green', label: 'Connected' };
+  }
+  return { tone: 'amber', label: 'Connecting' };
+}
+
 export default function App() {
+  const [route, setRoute] = useState(() => normalizePath(window.location.pathname));
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
 
   useEffect(() => {
-    api('/health').then(setHealth).catch((err) => setHealthError(err.message));
+    const onPopState = () => setRoute(normalizePath(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api('/health')
+      .then((data) => {
+        if (active) setHealth(data);
+      })
+      .catch((err) => {
+        if (active) setHealthError(err.message);
+      });
 
     const onConnect = () => {
-      socket.emit('ping:test', (res) => setSocketStatus(res?.pong ? 'connected (pong ok)' : 'connected'));
+      socket.emit('ping:test', (res) => {
+        if (active) setSocketStatus(res?.pong ? 'connected (pong ok)' : 'connected');
+      });
     };
-    const onDisconnect = () => setSocketStatus('disconnected');
-    const onError = () => setSocketStatus('error');
+    const onDisconnect = () => {
+      if (active) setSocketStatus('disconnected');
+    };
+    const onError = () => {
+      if (active) setSocketStatus('error');
+    };
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
@@ -24,6 +82,7 @@ export default function App() {
     socket.connect();
 
     return () => {
+      active = false;
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
       socket.off('connect_error', onError);
@@ -31,17 +90,45 @@ export default function App() {
     };
   }, []);
 
+  const navigate = (nextPath) => {
+    const normalized = normalizePath(nextPath);
+    if (normalized !== window.location.pathname) {
+      window.history.pushState({}, '', normalized);
+    }
+    setRoute(normalized);
+  };
+
+  const connectionBadge = getConnectionBadge(health, healthError, socketStatus);
+  const currentRoute = ROUTES[route];
+
   return (
-    <main className="container">
-      <h1>Chess Arena</h1>
-      <p>Project foundation: connection check</p>
-      <ul className="status">
-        <li>
-          API: {health ? health.status : healthError ? `error: ${healthError}` : 'checking...'}
-        </li>
-        <li>Database: {health ? health.db : '-'}</li>
-        <li>Socket: {socketStatus}</li>
-      </ul>
-    </main>
+    <div className="app-shell">
+      <Navbar
+        activeRoute={route}
+        onNavigate={navigate}
+        connectionBadge={connectionBadge}
+      />
+
+      <main className="main-content">
+        {route === '/' ? (
+          <LobbyPage
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+          />
+        ) : (
+          <PlaceholderPage
+            route={route}
+            title={currentRoute.title}
+            description={currentRoute.description}
+            onBackToLobby={() => navigate('/')}
+          />
+        )}
+      </main>
+
+      <footer className="footer-bar">
+        Chess Arena · Frontend Shell &amp; Lobby
+      </footer>
+    </div>
   );
 }
