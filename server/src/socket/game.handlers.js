@@ -1,8 +1,12 @@
 import { EVENTS, ERROR_CODES, gameRoom } from './events.js';
 import { onEvent, SocketError } from './utils.js';
-import { getGameRoom, addSocket, removeSocket, viewerCount } from './gameRooms.js';
+import { getGameRoom, addSocket, removeSocket, viewerCount, roleOf, ROLES } from './gameRooms.js';
+import { requireUser } from './auth.js';
+import { getGameEngine } from './gameEngine.js';
 
 const GAME_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+const PROMOTIONS = new Set(['q', 'r', 'b', 'n']);
 
 function parseGameId(payload) {
   const { gameId } = payload;
@@ -11,6 +15,48 @@ function parseGameId(payload) {
   }
   return gameId;
 }
+
+function parseMove(payload) {
+  const { uci, promotion, moveNo } = payload;
+  if (typeof uci !== 'string' || !UCI_RE.test(uci)) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Invalid move (expected UCI like "e2e4")');
+  }
+  if (promotion !== undefined && !PROMOTIONS.has(promotion)) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Invalid promotion piece');
+  }
+  if (!Number.isInteger(moveNo) || moveNo < 0) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Invalid moveNo');
+  }
+  // A promotion letter may come in the uci itself ("e7e8q") or separately, but not conflicting.
+  const inUci = uci[4];
+  if (inUci && promotion !== undefined && inUci !== promotion) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Conflicting promotion piece');
+  }
+  return { uci: uci.slice(0, 4), promotion: promotion ?? inUci, moveNo };
+}
+
+// Common guard for in-game actions: logged-in player of an existing game.
+// Turn order, game status and legality are decided by the game engine, not here.
+function playerContext(socket, payload) {
+  const gameId = parseGameId(payload);
+  const userId = requireUser(socket);
+  const room = getGameRoom(gameId);
+  if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
+  const colour = roleOf(room, userId);
+  if (colour === ROLES.SPECTATOR) {
+    throw new SocketError(ERROR_CODES.FORBIDDEN, 'Only players can do that');
+  }
+  return { gameId, userId, colour, socketId: socket.id };
+}
+
+// Client event -> engine action, with optional extra payload parsing.
+const ACTIONS = [
+  [EVENTS.GAME_MOVE, 'move', parseMove],
+  [EVENTS.GAME_RESIGN, 'resign'],
+  [EVENTS.GAME_DRAW_OFFER, 'offerDraw'],
+  [EVENTS.GAME_DRAW_ACCEPT, 'acceptDraw'],
+  [EVENTS.GAME_ABORT, 'abort'],
+];
 
 function leave(socket, gameId) {
   const room = getGameRoom(gameId);
@@ -51,6 +97,19 @@ export function registerGameHandlers(socket) {
     },
     gameOpts,
   );
+
+  for (const [event, action, parseExtra] of ACTIONS) {
+    onEvent(
+      socket,
+      event,
+      (payload) => {
+        const ctx = playerContext(socket, payload);
+        const extra = parseExtra ? parseExtra(payload) : {};
+        return getGameEngine()[action]({ ...ctx, ...extra });
+      },
+      gameOpts,
+    );
+  }
 
   socket.on('disconnect', () => {
     for (const gameId of [...socket.data.gameIds]) leave(socket, gameId);
