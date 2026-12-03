@@ -6,6 +6,9 @@
 //   - ratings for rated games                  -> rating.service applyGameRatings
 // installGameLogicBridge() is called once from src/index.js after the DB connects; the realtime
 // modules themselves never import Mongo code, so they stay testable in memory.
+//
+// Server restart: live games live in memory, so restoreActiveGames() rebuilds every ACTIVE game
+// from MongoDB at startup, and game:join / game:sync lazily load one this process doesn't know.
 
 import {
   startGame,
@@ -15,7 +18,16 @@ import {
   getGameById,
 } from '../services/game.service.js';
 import { applyGameRatings } from '../services/rating.service.js';
-import { startLiveGame, getLiveGame, setMoveHandler, setGameEndHandler, STATUS } from './liveGames.js';
+import Game from '../models/Game.js';
+import {
+  startLiveGame,
+  restoreLiveGame,
+  getLiveGame,
+  setMoveHandler,
+  setGameEndHandler,
+  STATUS,
+} from './liveGames.js';
+import { setGameLoader } from './game.handlers.js';
 
 const isGameOverError = (err) => err?.code === 'GAME_OVER';
 
@@ -30,8 +42,9 @@ export async function startMatchedGame(gameId) {
 
   const doc = await getGameById(id);
   if (!doc) throw new Error(`Game ${id} not found`);
-  if (doc.status === 'WAITING') await startGame(id);
-  else if (doc.status !== 'ACTIVE') throw new Error(`Game ${id} cannot go live (status ${doc.status})`);
+  if (doc.status === 'ACTIVE') return restoreFromDoc(doc); // already live before (e.g. restart)
+  if (doc.status !== 'WAITING') throw new Error(`Game ${id} cannot go live (status ${doc.status})`);
+  await startGame(id);
 
   return startLiveGame({
     gameId: id,
@@ -39,6 +52,50 @@ export async function startMatchedGame(gameId) {
     black: doc.black.toString(),
     timeControl: { baseMs: doc.timeControl.baseMs, incMs: doc.timeControl.incMs },
   });
+}
+
+// AI games are not played through the realtime layer (yet), so they are never restored here.
+const isRestorable = (doc) => doc?.status === 'ACTIVE' && doc.mode !== 'AI' && doc.white !== 'AI' && doc.black !== 'AI';
+
+function restoreFromDoc(doc) {
+  return restoreLiveGame({
+    gameId: doc._id.toString(),
+    white: doc.white.toString(),
+    black: doc.black.toString(),
+    timeControl: { baseMs: doc.timeControl.baseMs, incMs: doc.timeControl.incMs },
+    moves: doc.moves,
+    startedAt: doc.startedAt,
+  });
+}
+
+/** Game loader for game:join / game:sync: restore an ACTIVE game this process doesn't have. */
+export async function loadActiveGame(gameId) {
+  if (getLiveGame(gameId)) return getLiveGame(gameId);
+  let doc;
+  try {
+    doc = await getGameById(gameId);
+  } catch {
+    return null; // not an ObjectId: cannot be a persisted game
+  }
+  return isRestorable(doc) ? restoreFromDoc(doc) : null;
+}
+
+/** Startup: rebuild every ACTIVE game. A game that cannot be replayed is logged and skipped. */
+export async function restoreActiveGames() {
+  const docs = await Game.find({ status: 'ACTIVE', mode: { $ne: 'AI' } });
+  let restored = 0;
+  const failed = [];
+  for (const doc of docs) {
+    if (!isRestorable(doc)) continue;
+    try {
+      restoreFromDoc(doc);
+      restored++;
+    } catch (err) {
+      failed.push(doc._id.toString());
+      console.error(`[bridge] could not restore game ${doc._id}:`, err.message);
+    }
+  }
+  return { restored, failed };
 }
 
 // Move hook: persist the move with the mover's clock. A failure rejects the move (liveGames).
@@ -82,4 +139,5 @@ export function installGameLogicBridge() {
   installed = true;
   setMoveHandler(persistMove);
   setGameEndHandler(persistEnd);
+  setGameLoader(loadActiveGame);
 }
