@@ -7,8 +7,17 @@ const TIME_CONTROLS = [
   { id: '10+0', label: '10+0', category: 'Rapid', description: '10 min · No increment' },
 ];
 
-export function LobbyPage({ health, healthError, socketStatus }) {
-  const [selectedControl, setSelectedControl] = useState('3+2');
+export function LobbyPage({
+  selectedControl: controlledTimeControl,
+  onSelectControl,
+  health,
+  healthError,
+  socketStatus,
+}) {
+  const [internalControl, setInternalControl] = useState('3+2');
+  const selectedControl = controlledTimeControl ?? internalControl;
+  const setSelectedControl = onSelectControl ?? setInternalControl;
+
   const [rated, setRated] = useState(true);
   const [isSearching, setIsSearching] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);

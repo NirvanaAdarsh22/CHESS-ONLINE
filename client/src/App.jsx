@@ -3,16 +3,12 @@ import { api } from './lib/api.js';
 import { socket } from './lib/socket.js';
 import { Navbar } from './components/Navbar.jsx';
 import { LobbyPage } from './pages/LobbyPage.jsx';
+import { GameRoomPage } from './pages/GameRoomPage.jsx';
 import { PlaceholderPage } from './pages/PlaceholderPage.jsx';
 
 const ROUTES = {
   '/': { id: 'lobby' },
-  '/game': {
-    id: 'game',
-    title: 'Game Room',
-    description:
-      'Live board, server-authoritative clocks, move list, and in-game controls will live here.',
-  },
+  '/game': { id: 'game' },
   '/profile': {
     id: 'profile',
     title: 'Player Profile',
@@ -44,6 +40,7 @@ function getConnectionBadge(health, healthError, socketStatus) {
 
 export default function App() {
   const [route, setRoute] = useState(() => normalizePath(window.location.pathname));
+  const [selectedControl, setSelectedControl] = useState('3+2');
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
@@ -112,9 +109,16 @@ export default function App() {
       <main className="main-content">
         {route === '/' ? (
           <LobbyPage
+            selectedControl={selectedControl}
+            onSelectControl={setSelectedControl}
             health={health}
             healthError={healthError}
             socketStatus={socketStatus}
+          />
+        ) : route === '/game' ? (
+          <GameRoomPage
+            selectedControl={selectedControl}
+            onBackToLobby={() => navigate('/')}
           />
         ) : (
           <PlaceholderPage
