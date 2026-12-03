@@ -4,6 +4,7 @@ import { getGameRoom, addSocket, removeSocket, viewerCount, roleOf, isConnected,
 import { playerJoined, playerLeft, presenceOf } from './presence.js';
 import { requireUser } from './auth.js';
 import { getGameEngine } from './gameEngine.js';
+import { getGameState } from './liveGames.js';
 
 const GAME_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
@@ -60,6 +61,19 @@ const ACTIONS = [
   [EVENTS.GAME_CLAIM_WIN, 'claimWin'],
 ];
 
+// Full snapshot for one socket: room info (role, players, presence, viewers) + live game state.
+// Everything a refreshed or reconnected client needs to redraw the board, clocks and status.
+function snapshotFor(room, socket) {
+  return {
+    ...getGameState(room.gameId),
+    gameId: room.gameId,
+    role: roleOf(room, socket.data.userId),
+    players: { w: room.white, b: room.black },
+    viewers: viewerCount(room),
+    presence: presenceOf(room),
+  };
+}
+
 function leave(socket, gameId) {
   const room = getGameRoom(gameId);
   if (room) {
@@ -91,13 +105,24 @@ export function registerGameHandlers(socket) {
       socket.data.gameIds.add(gameId);
       if (!alreadyInRoom) playerJoined(room, role, wasConnected);
 
-      return {
-        gameId,
-        role,
-        players: { w: room.white, b: room.black },
-        viewers: viewerCount(room),
-        presence: presenceOf(room),
-      };
+      const state = snapshotFor(room, socket);
+      socket.emit(EVENTS.GAME_STATE, state);
+      return state;
+    },
+    gameOpts,
+  );
+
+  // Resync without re-joining, e.g. when a client sees a moveNo gap.
+  onEvent(
+    socket,
+    EVENTS.GAME_SYNC,
+    (payload) => {
+      const gameId = parseGameId(payload);
+      const room = getGameRoom(gameId);
+      if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
+      const state = snapshotFor(room, socket);
+      socket.emit(EVENTS.GAME_STATE, state);
+      return state;
     },
     gameOpts,
   );

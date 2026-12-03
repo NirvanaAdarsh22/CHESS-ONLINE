@@ -14,7 +14,8 @@ export const EVENTS = {
   // Game (handlers owned by Realtime)
   GAME_JOIN: 'game:join',
   GAME_LEAVE: 'game:leave',
-  GAME_STATE: 'game:state',
+  GAME_STATE: 'game:state', // S->C full snapshot, sent to the joining/syncing socket only
+  GAME_SYNC: 'game:sync', // C->S { gameId }: re-request game:state (e.g. after missing an event)
   GAME_MOVE: 'game:move',
   GAME_MOVED: 'game:moved',
   GAME_ERROR: 'game:error',

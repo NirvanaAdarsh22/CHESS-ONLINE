@@ -52,6 +52,7 @@ export function startLiveGame({
       white: white == null ? null : String(white),
       black: black == null ? null : String(black),
       chess: fen ? new Chess(fen) : new Chess(),
+      initialFen: fen ?? null, // null = standard start position
       moves: [], // { san, uci, fen, by, timeLeftMs, at }
       status: STATUS.ACTIVE,
       clock,
@@ -184,13 +185,15 @@ function scheduleFlag(game) {
   game.flagTimer.unref?.();
 }
 
-// Public snapshot (no internal objects). Used for game:state in later steps.
+// Public snapshot (whitelisted fields only, no internal objects or timers). Sent as game:state.
+// Clients can rebuild the board by replaying `moves` from `initialFen` (null = standard start).
 export function getGameState(gameId) {
   const game = getLiveGame(gameId);
   if (!game) return null;
   const now = Date.now();
   return {
     gameId: game.gameId,
+    initialFen: game.initialFen,
     fen: game.chess.fen(),
     turn: game.chess.turn(),
     moveNo: game.moves.length,
