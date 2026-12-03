@@ -3,6 +3,8 @@ import { env } from '../config/env.js';
 import { EVENTS, userRoom } from './events.js';
 import { socketAuth } from './auth.js';
 import { registerGameHandlers } from './game.handlers.js';
+import { setGameEngine } from './gameEngine.js';
+import { applyMove } from './liveGames.js';
 
 let io = null;
 
@@ -27,6 +29,7 @@ export function initSocket(httpServer) {
   });
 
   io.use(socketAuth);
+  setGameEngine({ move: applyMove }); // server-authoritative moves (socket/liveGames.js)
 
   io.on('connection', (socket) => {
     const { userId } = socket.data;
