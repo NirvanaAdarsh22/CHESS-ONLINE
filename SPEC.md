@@ -92,12 +92,13 @@ clocks → game end → ratings) → AI & review → Polish (reconnect, spectate
 | FINISHED → VOIDED | Admin | Cheating confirmed. Rating deltas reverted |
 
 ### Server-authoritative moves
-- **One function owns the truth:** `applyMove(gameId, userId, uci, moveNo)` in `game.service.js`. Socket handlers, AI games and tests all call it.
-- Checks, in order: game is ACTIVE → user is a player → it is their turn → `moveNo` equals the expected ply (otherwise reject as stale) → chess.js accepts the move.
+- **One function owns the truth:** `applyMove({ gameId, colour, uci, promotion, moveNo })` in `server/src/socket/liveGames.js` (Realtime). Socket handlers, AI games and tests all go through it.
+- Game Logic plugs in through hooks _(team convention)_: `startLiveGame({ gameId, white, black, fen?, timeControl? })` when a game starts; `setMoveHandler(fn)` to persist each move **before** it becomes official (if it throws, the move is rejected with `INTERNAL` and nothing changes); `setGameEndHandler(fn)` to save the result and return `{ w, b }` rating deltas for `game:over`.
+- Checks, in order: game is ACTIVE (a fallen flag ends it first) → user is a player → the socket has joined the game → `moveNo` is not ahead of the server (`STALE_MOVE`) → it is their turn (`NOT_YOUR_TURN`) → `moveNo` equals the current ply (otherwise `STALE_MOVE`) → chess.js accepts the move.
 - A pawn reaching the last rank without `promotion` is rejected; the UI shows a promotion picker.
-- Moves for one game are processed **sequentially** (in-memory async queue keyed by `gameId`).
+- Moves for one game are processed **sequentially** (in-memory async queue keyed by `gameId`). All player actions and the flag/abort timers share this queue. Single server process only; several instances would need a shared lock or sticky routing.
 - Persist with an atomic update conditioned on the previous ply count. `moves` is append-only.
-- Errors go out as `game:error` with code `ILLEGAL_MOVE` | `NOT_YOUR_TURN` | `GAME_OVER`. Rejected moves are never applied.
+- Errors go back in the ack (or as `game:error`) with the codes listed in §5. Rejected moves are never applied.
 
 ### Server-authoritative clocks
 - Never trust client time. Use server timestamps only.
@@ -108,13 +109,14 @@ clocks → game end → ratings) → AI & review → Polish (reconnect, spectate
 - **Timeout vs insufficient material:** if the side with time left cannot mate (e.g. lone king), the result is a **draw**.
 
 ### Game-ending conditions
-`CHECKMATE`, `STALEMATE`, `REPETITION` (threefold), `FIFTY_MOVE`, `INSUFFICIENT`, `RESIGN`, `TIMEOUT`, `AGREEMENT`, plus abort (status ABORTED).
+`CHECKMATE`, `STALEMATE`, `REPETITION` (threefold), `FIFTY_MOVE`, `INSUFFICIENT`, `RESIGN`, `TIMEOUT`, `AGREEMENT`, `ABANDONED` (win claimed after the opponent's reconnect grace period), plus abort (status ABORTED, reason `ABORTED`, result `null`).
 Results: `1-0` | `0-1` | `½-½`. All are detected on the server, which then emits `game:over`.
 
 ### Reconnection
 - `game:join { gameId }` → server replies `game:state` with the full snapshot (FEN, moves, clocks, players, chat, status).
 - The mover's clock keeps running while they are disconnected.
-- The opponent receives `opponent:status { connected, since }`. After **> 60 s** disconnected, show a countdown; on expiry the connected player may claim the win (P1), or the clock simply runs out.
+- The opponent receives `opponent:status { gameId, colour, connected, since, claimableAt? }`. After **> 60 s** disconnected (`claimableAt`), the connected player may send `game:claim-win` (result reason `ABANDONED`), or the clock simply runs out.
+- A client that notices a `moveNo` gap sends `game:sync { gameId }` to get a fresh `game:state` without re-joining.
 - Same user in two tabs: both stay in sync, moves from either are valid, no double processing.
 - `game:state` never includes hidden or internal fields.
 
@@ -224,20 +226,32 @@ Read-only board and clocks, viewer count; anyone with the link can watch. Specta
 ## 5. Socket.io event conventions
 
 Naming is `domain:action`. Every handler checks: the socket is authenticated → the user is a player in this game → the game is ACTIVE → it is their turn (for moves).
-Rate limits per connection: **10 moves/s**, **2 chat/s**.
+Rate limits per connection: **10 moves/s**, **2 chat/s**. Every other game event is also limited to 10/s per event. Excess events get `RATE_LIMITED`.
+
+**Connection.** `io({ auth: { token } })` (or `Authorization: Bearer <token>`). No token = guest (may spectate only). An invalid or expired token refuses the connection with `UNAUTHORIZED`. Tokens are checked at connect time only.
+
+**Acks.** Every C→S event takes an ack callback: `{ success: true, data }` or `{ success: false, error: { code, message } }`. Without an ack, errors are emitted as `game:error { event, code, message }` (`socket:error` for non-game events).
+
+**Error codes:** `BAD_REQUEST` · `UNAUTHORIZED` · `FORBIDDEN` (spectator acting) · `NOT_FOUND` · `ILLEGAL_MOVE` · `PROMOTION_REQUIRED` · `NOT_YOUR_TURN` · `STALE_MOVE` · `GAME_OVER` · `RATE_LIMITED` · `INTERNAL`.
 
 | Dir | Event | Payload |
 | --- | --- | --- |
 | C→S | `queue:join` / `queue:leave` | `{ timeControl: "3+2", rated: true }` |
 | S→C | `match:found` | `{ gameId, colour, opponent: { username, rating } }` |
-| C→S | `game:join` | `{ gameId }` → server replies `game:state` (full snapshot) |
-| C→S | `game:move` | `{ gameId, uci: "e2e4", promotion?: "q", moveNo }` |
-| S→C | `game:moved` | `{ san, fen, clocks: { w, b }, turn, moveNo, serverTs }` |
-| S→C | `game:error` | `{ code: "ILLEGAL_MOVE" \| "NOT_YOUR_TURN" \| "GAME_OVER" }` |
-| C→S | `game:resign` / `game:draw-offer` / `game:draw-accept` / `game:abort` | `{ gameId }` |
-| S→C | `game:over` | `{ result: "1-0", reason: "TIMEOUT", ratingDelta: { w: 19, b: -19 } }` |
-| S→C | `opponent:status` | `{ connected: false, since }` |
+| C→S | `game:join` | `{ gameId }` → ack and `game:state` with the full snapshot. Players and spectators. Max **10** games per connection |
+| C→S | `game:sync` | `{ gameId }` → fresh `game:state` (e.g. after a `moveNo` gap) |
+| C→S | `game:leave` | `{ gameId }` |
+| S→C | `game:state` | `{ gameId, role, players: { w, b }, viewers, presence, initialFen, fen, turn, moveNo, moves[], status, result, endReason, ratingDelta, drawOffer, clocks, clockRunning, timeControl, serverTs }` |
+| C→S | `game:move` | `{ gameId, uci: "e2e4", promotion?: "q", moveNo }` (`moveNo` = plies already played; the promotion may also be the 5th uci char) |
+| S→C | `game:moved` | `{ gameId, san, uci, fen, clocks: { w, b }, turn, moveNo, serverTs }` |
+| S→C | `game:error` | `{ event, code, message }` (only when the client sent no ack) |
+| C→S | `game:resign` / `game:draw-offer` / `game:draw-accept` / `game:abort` / `game:claim-win` | `{ gameId }` |
+| S→C | `game:draw-offered` | `{ gameId, by, serverTs }` (a move by the receiver declines it) |
+| S→C | `game:over` | `{ gameId, status, result: "1-0", reason: "TIMEOUT", ratingDelta: { w: 19, b: -19 }, clocks, serverTs }` |
+| S→C | `opponent:status` | `{ gameId, colour, connected, since, claimableAt? }` |
 | both | `chat:message` | `{ gameId, text }` |
+
+A player must `game:join` before acting in a game, so the acting tab receives the broadcasts and presence stays accurate. A finished game stays in memory for **10 min** (`game:state` still works). After that, socket calls return `NOT_FOUND` and the client loads the game over REST.
 
 Each game uses one Socket.io room, `game:<gameId>`, shared by players and spectators _(team convention)_.
 
@@ -252,7 +266,7 @@ Each game uses one Socket.io room, `game:<gameId>`, shared by players and specta
 `rated` · `mode` MATCHMAKING|CHALLENGE|AI · `status` WAITING|ACTIVE|FINISHED|ABORTED|VOIDED ·
 `moves [{ san, uci, fen, by, timeLeftMs, at }]` (append-only) · `fen`, `turn` (denormalised for fast restore) ·
 `clocks { wMs, bMs, lastMoveAt }` (server source of truth) · `result` 1-0|0-1|½-½ ·
-`endReason` CHECKMATE|TIMEOUT|RESIGN|STALEMATE|REPETITION|FIFTY_MOVE|INSUFFICIENT|AGREEMENT · `ratingBefore {w,b}`, `ratingDelta {w,b}`
+`endReason` CHECKMATE|TIMEOUT|RESIGN|STALEMATE|REPETITION|FIFTY_MOVE|INSUFFICIENT|AGREEMENT|ABANDONED · `ratingBefore {w,b}`, `ratingDelta {w,b}`
 
 | Collection | Key fields |
 | --- | --- |
