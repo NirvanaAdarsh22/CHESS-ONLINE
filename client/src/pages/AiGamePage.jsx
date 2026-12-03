@@ -3,6 +3,11 @@ import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { ChessPiece } from '../components/ChessPiece.jsx';
 import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
+import {
+  boardMapFromChess,
+  describeGameOver,
+  findCheckSquare,
+} from '../lib/chessHelpers.js';
 
 const TIME_CONTROLS = ['1+0', '3+2', '5+0', '10+0'];
 
@@ -12,40 +17,6 @@ const PROMOTION_OPTIONS = [
   { type: 'b', label: 'Bishop' },
   { type: 'n', label: 'Knight' },
 ];
-
-function buildBoardMap(chess) {
-  const board = {};
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell) board[cell.square] = { color: cell.color, type: cell.type };
-    }
-  }
-  return board;
-}
-
-function findCheckSquare(chess) {
-  if (!chess.isCheck()) return null;
-  const turn = chess.turn();
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell && cell.type === 'k' && cell.color === turn) return cell.square;
-    }
-  }
-  return null;
-}
-
-function getGameOverText(chess) {
-  if (!chess.isGameOver()) return '';
-  if (chess.isCheckmate()) {
-    const winner = chess.turn() === 'w' ? 'Black' : 'White';
-    return `Checkmate! ${winner} wins.`;
-  }
-  if (chess.isStalemate()) return 'Stalemate! Draw (½-½).';
-  if (chess.isThreefoldRepetition()) return 'Draw by threefold repetition (½-½).';
-  if (chess.isInsufficientMaterial()) return 'Draw by insufficient material (½-½).';
-  if (chess.isDrawByFiftyMoves()) return 'Draw by fifty-move rule (½-½).';
-  return 'Game drawn (½-½).';
-}
 
 export function AiGamePage({ onBackToLobby }) {
   const chessRef = useRef(null);
@@ -64,11 +35,11 @@ export function AiGamePage({ onBackToLobby }) {
   const [version, setVersion] = useState(0);
 
   const chess = chessRef.current;
-  const board = useMemo(() => buildBoardMap(chess), [chess, version]);
+  const board = useMemo(() => boardMapFromChess(chess), [chess, version]);
   const history = useMemo(() => chess.history({ verbose: true }), [chess, version]);
   const lastMove = history.length > 0 ? history[history.length - 1] : null;
   const checkSquare = useMemo(() => findCheckSquare(chess), [chess, version]);
-  const gameOverText = useMemo(() => getGameOverText(chess), [chess, version]);
+  const gameOverText = useMemo(() => describeGameOver(chess)?.message ?? '', [chess, version]);
   const turn = chess.turn();
   const isPlayerTurn = !gameOverText && turn === playerColor;
 

@@ -2,20 +2,10 @@ import { useMemo } from 'react';
 import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
-
-function getStartBoard() {
-  const chess = new Chess();
-  const board = {};
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell) board[cell.square] = { color: cell.color, type: cell.type };
-    }
-  }
-  return board;
-}
+import { boardMapFromChess } from '../lib/chessHelpers.js';
 
 export function WatchPage({ onBackToLobby }) {
-  const previewBoard = useMemo(() => getStartBoard(), []);
+  const previewBoard = useMemo(() => boardMapFromChess(new Chess()), []);
 
   return (
     <div className="game-layout">

@@ -3,6 +3,11 @@ import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { ChessPiece } from '../components/ChessPiece.jsx';
 import { PlayerPanel } from '../components/PlayerPanel.jsx';
+import {
+  boardMapFromChess,
+  describeGameOver,
+  findCheckSquare,
+} from '../lib/chessHelpers.js';
 
 const TIME_CONTROL_CLOCKS = {
   '1+0': { base: '01:00', inc: '+0s' },
@@ -17,83 +22,6 @@ const PROMOTION_OPTIONS = [
   { type: 'b', label: 'Bishop' },
   { type: 'n', label: 'Knight' },
 ];
-
-function buildBoardMap(chess) {
-  const board = {};
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell) {
-        board[cell.square] = { color: cell.color, type: cell.type };
-      }
-    }
-  }
-  return board;
-}
-
-function findKingInCheckSquare(chess) {
-  if (!chess.isCheck()) return null;
-  const turn = chess.turn();
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell && cell.type === 'k' && cell.color === turn) {
-        return cell.square;
-      }
-    }
-  }
-  return null;
-}
-
-function getGameOverState(chess) {
-  if (!chess.isGameOver()) return null;
-
-  if (chess.isCheckmate()) {
-    const winner = chess.turn() === 'w' ? 'Black' : 'White';
-    const result = chess.turn() === 'w' ? '0-1' : '1-0';
-    return {
-      reason: 'CHECKMATE',
-      result,
-      message: `Checkmate! ${winner} wins (${result}).`,
-    };
-  }
-
-  if (chess.isStalemate()) {
-    return {
-      reason: 'STALEMATE',
-      result: '½-½',
-      message: 'Stalemate! Draw (½-½).',
-    };
-  }
-
-  if (chess.isThreefoldRepetition()) {
-    return {
-      reason: 'REPETITION',
-      result: '½-½',
-      message: 'Draw by threefold repetition (½-½).',
-    };
-  }
-
-  if (chess.isInsufficientMaterial()) {
-    return {
-      reason: 'INSUFFICIENT',
-      result: '½-½',
-      message: 'Draw by insufficient material (½-½).',
-    };
-  }
-
-  if (chess.isDrawByFiftyMoves()) {
-    return {
-      reason: 'FIFTY_MOVE',
-      result: '½-½',
-      message: 'Draw by fifty-move rule (½-½).',
-    };
-  }
-
-  return {
-    reason: 'DRAW',
-    result: '½-½',
-    message: 'Game drawn (½-½).',
-  };
-}
 
 function extractCaptures(history) {
   const capturedByWhite = [];
@@ -121,14 +49,14 @@ function readSnapshot(chess) {
   const { capturedByWhite, capturedByBlack } = extractCaptures(history);
 
   return {
-    board: buildBoardMap(chess),
+    board: boardMapFromChess(chess),
     turn: chess.turn(),
     history,
     lastMove: latest ? { from: latest.from, to: latest.to } : null,
     capturedByWhite,
     capturedByBlack,
-    checkSquare: findKingInCheckSquare(chess),
-    gameOver: getGameOverState(chess),
+    checkSquare: findCheckSquare(chess),
+    gameOver: describeGameOver(chess),
   };
 }
 

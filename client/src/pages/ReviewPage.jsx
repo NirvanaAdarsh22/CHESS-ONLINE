@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
+import { boardMapFromChess } from '../lib/chessHelpers.js';
 
 const SAMPLE_PGN = '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O';
 
@@ -15,28 +16,18 @@ function parsePgnFrames(pgnText) {
 
   const moves = chess.history({ verbose: true });
   const replay = new Chess();
-  const frames = [{ board: toBoardMap(replay), lastMove: null, san: 'Start' }];
+  const frames = [{ board: boardMapFromChess(replay), lastMove: null, san: 'Start' }];
 
   for (const move of moves) {
     replay.move(move);
     frames.push({
-      board: toBoardMap(replay),
+      board: boardMapFromChess(replay),
       lastMove: { from: move.from, to: move.to },
       san: move.san,
     });
   }
 
   return { frames, moves };
-}
-
-function toBoardMap(chess) {
-  const board = {};
-  for (const row of chess.board()) {
-    for (const cell of row) {
-      if (cell) board[cell.square] = { color: cell.color, type: cell.type };
-    }
-  }
-  return board;
 }
 
 export function ReviewPage({ onBackToLobby }) {
@@ -49,6 +40,20 @@ export function ReviewPage({ onBackToLobby }) {
   const frames = parsed?.frames ?? [];
   const moves = parsed?.moves ?? [];
   const currentFrame = frames[plyIndex] ?? frames[0];
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      const tag = event.target?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+      if (event.key === 'ArrowLeft') {
+        setPlyIndex((p) => Math.max(0, p - 1));
+      } else if (event.key === 'ArrowRight') {
+        setPlyIndex((p) => Math.min(moves.length, p + 1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [moves.length]);
 
   const handleLoadPgn = (event) => {
     event.preventDefault();
