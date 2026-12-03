@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import {
   TIME_CONTROLS,
   GameServiceError,
+  createGame,
+  toPublicGame,
 } from './game.service.js';
 
 export const BASE_RATING_BAND = 100;
@@ -15,7 +17,8 @@ const OBJECT_ID_HEX_RE = /^[a-fA-F0-9]{24}$/;
 // Active queue entries keyed by normalized userId (at most one entry per user).
 const queue = new Map();
 
-// Serializes all queue mutations so simultaneous joins or cancellations are safe.
+// Serializes all queue mutations and pairing sweeps so simultaneous joins or
+// cancellations cannot double-match a single user or queue entry.
 let queueLock = Promise.resolve();
 
 async function withMatchmakingLock(task) {
@@ -119,8 +122,70 @@ function formatEntry(entry, now = Date.now()) {
   };
 }
 
+async function createMatchPair(entryA, entryB, rng = Math.random) {
+  // Remove both entries before awaiting createGame so neither can be paired again.
+  queue.delete(entryA.userId);
+  queue.delete(entryB.userId);
+
+  const aIsWhite = rng() < 0.5;
+  const whiteEntry = aIsWhite ? entryA : entryB;
+  const blackEntry = aIsWhite ? entryB : entryA;
+
+  try {
+    const gameDoc = await createGame({
+      white: whiteEntry.userId,
+      black: blackEntry.userId,
+      timeControl: whiteEntry.timeControl,
+      rated: whiteEntry.rated,
+      mode: 'MATCHMAKING',
+      ratingBefore: {
+        w: whiteEntry.rating,
+        b: blackEntry.rating,
+      },
+      initialStatus: 'WAITING',
+    });
+
+    const game = toPublicGame(gameDoc);
+    return {
+      game,
+      white: {
+        userId: whiteEntry.userId,
+        socketId: whiteEntry.socketId ?? null,
+        payload: {
+          gameId: game.id,
+          colour: 'w',
+          opponent: {
+            userId: blackEntry.userId,
+            username: blackEntry.username,
+            rating: blackEntry.rating,
+          },
+        },
+      },
+      black: {
+        userId: blackEntry.userId,
+        socketId: blackEntry.socketId ?? null,
+        payload: {
+          gameId: game.id,
+          colour: 'b',
+          opponent: {
+            userId: whiteEntry.userId,
+            username: whiteEntry.username,
+            rating: whiteEntry.rating,
+          },
+        },
+      },
+    };
+  } catch (err) {
+    // Restore queue entries if persistence fails so players are not silently dropped.
+    if (!queue.has(entryA.userId)) queue.set(entryA.userId, entryA);
+    if (!queue.has(entryB.userId)) queue.set(entryB.userId, entryB);
+    throw err;
+  }
+}
+
 /**
- * Adds or updates a player's queue entry according to timeControl and rated rules.
+ * Adds a player to the matchmaking queue (or updates their existing entry on
+ * repeated joins) and immediately attempts to pair them within rating bands.
  */
 export async function joinQueue({
   userId,
@@ -130,6 +195,7 @@ export async function joinQueue({
   rated = true,
   socketId = null,
   now = Date.now(),
+  rng = Math.random,
 } = {}) {
   const id = normalizeUserId(userId);
   const tcKey = validateTimeControlKey(timeControl);
@@ -156,6 +222,13 @@ export async function joinQueue({
     };
 
     queue.set(id, entry);
+
+    const opponent = findBestOpponent(entry, now);
+    if (opponent) {
+      const match = await createMatchPair(entry, opponent, rng);
+      return { status: 'MATCHED', match };
+    }
+
     return {
       status: 'QUEUED',
       entry: formatEntry(entry, now),
@@ -179,10 +252,23 @@ export async function leaveQueue(userId) {
 }
 
 /**
- * Evaluates waiting queue entries for >= 60 s AI fallback suggestions.
+ * Sweeps waiting queue entries to pair players whose rating bands have widened
+ * and reports any entries waiting >= 60 s that qualify for "Play AI instead".
  */
-export async function tickQueue({ now = Date.now() } = {}) {
+export async function tickQueue({ now = Date.now(), rng = Math.random } = {}) {
   return withMatchmakingLock(async () => {
+    const matches = [];
+    const entries = [...queue.values()].sort((a, b) => a.joinedAt - b.joinedAt);
+
+    for (const entry of entries) {
+      if (!queue.has(entry.userId)) continue;
+      const opponent = findBestOpponent(entry, now);
+      if (opponent) {
+        const match = await createMatchPair(entry, opponent, rng);
+        matches.push(match);
+      }
+    }
+
     const aiSuggestions = [];
     for (const entry of queue.values()) {
       const waitMs = Math.max(0, now - entry.joinedAt);
@@ -192,7 +278,7 @@ export async function tickQueue({ now = Date.now() } = {}) {
       }
     }
 
-    return { matches: [], aiSuggestions };
+    return { matches, aiSuggestions };
   });
 }
 
@@ -220,5 +306,3 @@ export async function clearQueue() {
     queue.clear();
   });
 }
-
-export { canPairEntries, findBestOpponent };
