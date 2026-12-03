@@ -3,6 +3,7 @@ import { Chess } from 'chess.js';
 import { ChessBoard } from './ChessBoard.jsx';
 import { ChessPiece } from './ChessPiece.jsx';
 import { PlayerPanel } from './PlayerPanel.jsx';
+import { api } from '../lib/api.js';
 import { emitWithAck, socket } from '../lib/socket.js';
 import { boardMapFromChess, findCheckSquare } from '../lib/chessHelpers.js';
 
@@ -48,7 +49,7 @@ function extractCapturesFromHistory(chess) {
   return { capturedByWhite, capturedByBlack };
 }
 
-export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
+export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby, onNavigate }) {
   const [game, setGame] = useState(null);
   const [loading, setLoading] = useState(true);
   const [joinError, setJoinError] = useState('');
@@ -57,6 +58,11 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
   const [selectedSquare, setSelectedSquare] = useState(null);
   const [pendingPromotion, setPendingPromotion] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatInput, setChatInput] = useState('');
+  const [chatMuted, setChatMuted] = useState(false);
+  const [chatError, setChatError] = useState('');
+  const [reportNotice, setReportNotice] = useState('');
   const orientationInitializedRef = useRef(false);
   const moveNoRef = useRef(0);
 
@@ -95,10 +101,20 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
 
     if (socket.connected) {
       joinOrSync('game:join');
+      emitWithAck('chat:history', { gameId }).then((res) => {
+        if (res.success && Array.isArray(res.data?.messages)) {
+          setChatMessages(res.data.messages);
+        }
+      });
     }
 
     const onConnect = () => {
       joinOrSync('game:join');
+      emitWithAck('chat:history', { gameId }).then((res) => {
+        if (res.success && Array.isArray(res.data?.messages)) {
+          setChatMessages(res.data.messages);
+        }
+      });
     };
 
     const onGameState = (snapshot) => {
@@ -190,6 +206,11 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
       setActionError(err?.message || 'Game error');
     };
 
+    const onChatMessage = (msg) => {
+      if (msg?.gameId !== gameId) return;
+      setChatMessages((prev) => [...prev, msg]);
+    };
+
     socket.on('connect', onConnect);
     socket.on('game:state', onGameState);
     socket.on('game:moved', onGameMoved);
@@ -197,6 +218,7 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
     socket.on('opponent:status', onOpponentStatus);
     socket.on('game:over', onGameOver);
     socket.on('game:error', onGameError);
+    socket.on('chat:message', onChatMessage);
 
     return () => {
       socket.off('connect', onConnect);
@@ -206,6 +228,7 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
       socket.off('opponent:status', onOpponentStatus);
       socket.off('game:over', onGameOver);
       socket.off('game:error', onGameError);
+      socket.off('chat:message', onChatMessage);
       if (socket.connected) {
         socket.emit('game:leave', { gameId });
       }
@@ -574,6 +597,17 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
                     Claim Win (Opponent Abandoned)
                   </button>
                 )}
+
+                {game.status === 'FINISHED' && onNavigate && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    style={{ gridColumn: '1 / -1' }}
+                    onClick={() => onNavigate(`/review/${gameId}`)}
+                  >
+                    Review Game with Stockfish
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -611,6 +645,92 @@ export function LiveGameView({ gameId, spectatorOnly = false, onBackToLobby }) {
             )}
           </div>
         </section>
+
+        {!isSpectator && (
+          <section className="panel" aria-labelledby="live-chat-heading">
+            <div className="move-history-header">
+              <h2 id="live-chat-heading" className="section-title">
+                Game Chat
+              </h2>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => setChatMuted((m) => !m)}
+              >
+                {chatMuted ? 'Unmute' : 'Mute'}
+              </button>
+            </div>
+            {chatMuted ? (
+              <p className="sim-note">Chat is muted.</p>
+            ) : (
+              <>
+                <div className="move-history-scroll" style={{ maxHeight: '130px' }}>
+                  {chatMessages.length === 0 ? (
+                    <p className="move-empty">No messages yet.</p>
+                  ) : (
+                    chatMessages.map((m, idx) => (
+                      <div key={idx} style={{ fontSize: '0.84rem', marginBottom: '0.25rem' }}>
+                        <strong>{m.username || 'Player'}:</strong> {m.text}
+                      </div>
+                    ))
+                  )}
+                </div>
+                {chatError && <p className="field-error">{chatError}</p>}
+                <form
+                  className="password-row"
+                  style={{ marginTop: '0.5rem' }}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const text = chatInput.trim();
+                    if (!text) return;
+                    setChatError('');
+                    const res = await emitWithAck('chat:message', { gameId, text });
+                    if (!res.success) {
+                      setChatError(res.error?.message || 'Failed to send message.');
+                    } else {
+                      setChatInput('');
+                    }
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="text-input"
+                    placeholder="Send message..."
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                  />
+                  <button type="submit" className="secondary-btn">
+                    Send
+                  </button>
+                </form>
+              </>
+            )}
+
+            {game.status === 'FINISHED' && (
+              <div style={{ marginTop: '0.75rem' }}>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={async () => {
+                    setReportNotice('');
+                    try {
+                      await api('/v1/reports', {
+                        method: 'POST',
+                        body: JSON.stringify({ gameId, reason: 'Suspicious play / misconduct reported from game room' }),
+                      });
+                      setReportNotice('Report submitted for admin review.');
+                    } catch (err) {
+                      setReportNotice(err.message || 'Could not submit report.');
+                    }
+                  }}
+                >
+                  Report Opponent
+                </button>
+                {reportNotice && <p className="sim-note">{reportNotice}</p>}
+              </div>
+            )}
+          </section>
+        )}
       </aside>
     </div>
   );

@@ -1,7 +1,14 @@
 import { io } from 'socket.io-client';
 
-// Single shared socket instance. Connects to the same origin (proxied to the backend by Vite).
-export const socket = io({ autoConnect: false });
+// Same-origin (Vite proxy) in development; VITE_SERVER_URL in production (e.g. Vercel -> Render/Railway).
+const SOCKET_ORIGIN =
+  import.meta.env.PROD && import.meta.env.VITE_SERVER_URL
+    ? import.meta.env.VITE_SERVER_URL.replace(/\/+$/, '')
+    : undefined;
+
+export const socket = SOCKET_ORIGIN
+  ? io(SOCKET_ORIGIN, { autoConnect: false })
+  : io({ autoConnect: false });
 
 export function connectSocketWithAuth() {
   const token = localStorage.getItem('token');

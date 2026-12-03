@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { ChessPiece } from '../components/ChessPiece.jsx';
-import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
+import { api } from '../lib/api.js';
+import { AI_LEVELS, getMoveForLevel } from '../lib/aiLevels.js';
+import { stockfish } from '../lib/stockfish.js';
 import {
   boardMapFromChess,
   describeGameOver,
@@ -18,12 +20,24 @@ const PROMOTION_OPTIONS = [
   { type: 'n', label: 'Knight' },
 ];
 
-export function AiGamePage({ onBackToLobby }) {
+function parseUci(uci) {
+  if (typeof uci !== 'string' || uci.length < 4) return null;
+  return {
+    from: uci.slice(0, 2),
+    to: uci.slice(2, 4),
+    promotion: uci.length >= 5 ? uci[4] : undefined,
+  };
+}
+
+export function AiGamePage({ currentUser, onBackToLobby, onNavigate }) {
   const chessRef = useRef(null);
   if (!chessRef.current) {
     chessRef.current = new Chess();
   }
-  const workerRef = useRef(null);
+
+  const sessionIdRef = useRef(1);
+  const persistedGameIdRef = useRef(null);
+  const persistChainRef = useRef(Promise.resolve());
 
   const [level, setLevel] = useState(3);
   const [playerColor, setPlayerColor] = useState('w');
@@ -31,7 +45,9 @@ export function AiGamePage({ onBackToLobby }) {
   const [selectedSquare, setSelectedSquare] = useState(null);
   const [pendingPromotion, setPendingPromotion] = useState(null);
   const [aiThinking, setAiThinking] = useState(false);
-  const [workerError, setWorkerError] = useState('');
+  const [engineError, setEngineError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [persistedGameId, setPersistedGameId] = useState(null);
   const [version, setVersion] = useState(0);
 
   const chess = chessRef.current;
@@ -39,52 +55,112 @@ export function AiGamePage({ onBackToLobby }) {
   const history = useMemo(() => chess.history({ verbose: true }), [chess, version]);
   const lastMove = history.length > 0 ? history[history.length - 1] : null;
   const checkSquare = useMemo(() => findCheckSquare(chess), [chess, version]);
-  const gameOverText = useMemo(() => describeGameOver(chess)?.message ?? '', [chess, version]);
+  const gameOverInfo = useMemo(() => describeGameOver(chess), [chess, version]);
+  const gameOverText = gameOverInfo?.message ?? '';
   const turn = chess.turn();
   const isPlayerTurn = !gameOverText && turn === playerColor;
+  const levelConfig = AI_LEVELS[level - 1] ?? AI_LEVELS[2];
 
+  // Warm up Stockfish WASM worker once on mount and stop pending searches on unmount.
   useEffect(() => {
-    const worker = new Worker(new URL('../workers/ai.worker.js', import.meta.url), {
-      type: 'module',
+    let active = true;
+    stockfish.init().catch((err) => {
+      if (active) setEngineError(err.message || 'Stockfish initialization failed.');
     });
-    workerRef.current = worker;
-
-    worker.onmessage = (event) => {
-      const { move, error } = event.data ?? {};
-      setAiThinking(false);
-      if (error) {
-        setWorkerError(error);
-        return;
-      }
-      if (move && !chessRef.current.isGameOver()) {
-        try {
-          chessRef.current.move(move);
-          setVersion((v) => v + 1);
-        } catch {
-          setWorkerError('AI worker returned an invalid move.');
-        }
-      }
-    };
-
-    worker.onerror = () => {
-      setAiThinking(false);
-      setWorkerError('Web Worker failed to respond.');
-    };
 
     return () => {
-      worker.terminate();
-      workerRef.current = null;
+      active = false;
+      stockfish.stop().catch(() => {});
     };
   }, []);
 
+  const enqueuePersistMove = ({ uci, moveNo, actor, sessionId, colour, tc, aiLvl }) => {
+    if (!currentUser) return;
+    persistChainRef.current = persistChainRef.current
+      .then(async () => {
+        if (sessionIdRef.current !== sessionId) return;
+        let gameId = persistedGameIdRef.current;
+        if (!gameId) {
+          const createRes = await api('/v1/games/ai', {
+            method: 'POST',
+            body: JSON.stringify({ level: aiLvl, colour, timeControl: tc }),
+          });
+          if (sessionIdRef.current !== sessionId) return;
+          gameId = createRes.data?.game?.id ?? null;
+          persistedGameIdRef.current = gameId;
+          setPersistedGameId(gameId);
+        }
+        if (!gameId) return;
+
+        await api(`/v1/games/ai/${gameId}/moves`, {
+          method: 'POST',
+          body: JSON.stringify({ uci, moveNo, actor }),
+        });
+      })
+      .catch((err) => {
+        if (sessionIdRef.current === sessionId) {
+          setSaveError(err.message || 'Could not save AI move to server.');
+        }
+      });
+  };
+
   useEffect(() => {
-    if (gameOverText || turn === playerColor || !workerRef.current) {
-      return;
+    if (gameOverText || turn === playerColor) {
+      return undefined;
     }
+
+    const activeSession = sessionIdRef.current;
+    const controller = new AbortController();
+    const fen = chessRef.current.fen();
+    const currentPly = chessRef.current.history().length;
+
     setAiThinking(true);
-    setWorkerError('');
-    workerRef.current.postMessage({ fen: chess.fen(), level });
-  }, [turn, playerColor, gameOverText, version, level, chess]);
+    setEngineError('');
+
+    getMoveForLevel(fen, level, {
+      newGame: currentPly <= 1,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted || sessionIdRef.current !== activeSession) return;
+        const parsed = parseUci(res?.bestMove);
+        if (!parsed) {
+          setEngineError('Stockfish did not return a move.');
+          return;
+        }
+        const applied = chessRef.current.move(parsed);
+        if (!applied) {
+          setEngineError(`Stockfish returned an illegal move (${res.bestMove}).`);
+          return;
+        }
+        const uci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
+        enqueuePersistMove({
+          uci,
+          moveNo: currentPly,
+          actor: 'AI',
+          sessionId: activeSession,
+          colour: playerColor,
+          tc: timeControl,
+          aiLvl: level,
+        });
+        setVersion((v) => v + 1);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || err?.code === 'ABORTED') return;
+        if (sessionIdRef.current === activeSession) {
+          setEngineError(err.message || 'Stockfish failed to compute a move.');
+        }
+      })
+      .finally(() => {
+        if (sessionIdRef.current === activeSession) {
+          setAiThinking(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [turn, playerColor, gameOverText, version, level, timeControl]);
 
   const destinationSquares = useMemo(() => {
     const targets = new Set();
@@ -96,12 +172,39 @@ export function AiGamePage({ onBackToLobby }) {
   }, [selectedSquare, isPlayerTurn, aiThinking, pendingPromotion, chess, version]);
 
   const startNewAiGame = (nextColor = playerColor) => {
+    sessionIdRef.current += 1;
+    persistedGameIdRef.current = null;
+    persistChainRef.current = Promise.resolve();
+    stockfish.stop().catch(() => {});
+
     chessRef.current.reset();
     setPlayerColor(nextColor);
     setSelectedSquare(null);
     setPendingPromotion(null);
     setAiThinking(false);
-    setWorkerError('');
+    setEngineError('');
+    setSaveError('');
+    setPersistedGameId(null);
+    setVersion((v) => v + 1);
+  };
+
+  const applyHumanMove = (moveObj) => {
+    const moveNo = chess.history().length;
+    const applied = chess.move(moveObj);
+    if (!applied) return;
+
+    const uci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
+    enqueuePersistMove({
+      uci,
+      moveNo,
+      actor: 'player',
+      sessionId: sessionIdRef.current,
+      colour: playerColor,
+      tc: timeControl,
+      aiLvl: level,
+    });
+    setSelectedSquare(null);
+    setPendingPromotion(null);
     setVersion((v) => v + 1);
   };
 
@@ -130,9 +233,7 @@ export function AiGamePage({ onBackToLobby }) {
         setPendingPromotion({ from: selectedSquare, to: square, color: playerColor });
         return;
       }
-      chess.move({ from: selectedSquare, to: square });
-      setSelectedSquare(null);
-      setVersion((v) => v + 1);
+      applyHumanMove({ from: selectedSquare, to: square });
       return;
     }
 
@@ -145,14 +246,11 @@ export function AiGamePage({ onBackToLobby }) {
 
   const handlePromotionChoice = (type) => {
     if (!pendingPromotion) return;
-    chess.move({
+    applyHumanMove({
       from: pendingPromotion.from,
       to: pendingPromotion.to,
       promotion: type,
     });
-    setPendingPromotion(null);
-    setSelectedSquare(null);
-    setVersion((v) => v + 1);
   };
 
   return (
@@ -206,23 +304,17 @@ export function AiGamePage({ onBackToLobby }) {
         <section className="panel">
           <div className="game-meta-header">
             <div>
-              <p className="eyebrow">Play vs AI · Unrated</p>
-              <h1 className="game-title">AI Practice Board</h1>
+              <p className="eyebrow">Play vs Stockfish WASM · Unrated</p>
+              <h1 className="game-title">Play vs AI</h1>
             </div>
             <button type="button" className="secondary-btn" onClick={onBackToLobby}>
               Back to Lobby
             </button>
           </div>
 
-          <IntegrationNotice
-            title="Web Worker Fallback Active (Stockfish Pending)"
-            endpoint="POST /api/v1/games/ai & POST /api/v1/games/ai/:id/moves"
-            details="Opponent moves run off the main thread in a Web Worker using chess.js. Stockfish WASM and backend AI game persistence are not installed/connected yet."
-          />
-
           <div className="form-stack">
             <label className="field-label" htmlFor="ai-level-slider">
-              AI Level: <strong>{level} / 8</strong>
+              AI Level: <strong>{level} / 8 ({levelConfig.name})</strong>
             </label>
             <input
               id="ai-level-slider"
@@ -272,14 +364,22 @@ export function AiGamePage({ onBackToLobby }) {
             </div>
           </div>
 
-          {(aiThinking || gameOverText || workerError) && (
+          {(aiThinking || gameOverText || engineError || saveError) && (
             <div
-              className={`game-status-banner${gameOverText ? ' is-gameover' : workerError ? ' is-check' : ''}`}
+              className={`game-status-banner${gameOverText ? ' is-gameover' : engineError || saveError ? ' is-check' : ''}`}
               role="status"
             >
-              {workerError || gameOverText || 'AI thinking in Web Worker...'}
+              {engineError || saveError || gameOverText || `Stockfish (${levelConfig.name}) thinking...`}
             </div>
           )}
+
+          <p className="sim-note">
+            {currentUser
+              ? persistedGameId
+                ? `Saving moves to your account (Game ID: ${persistedGameId}).`
+                : 'Signed in: this AI game will be saved once the first move is played.'
+              : 'Guest mode: playing locally in browser. Sign in to save AI games for Review.'}
+          </p>
 
           <div className="shell-actions">
             <button
@@ -289,6 +389,15 @@ export function AiGamePage({ onBackToLobby }) {
             >
               Reset AI Game ({timeControl})
             </button>
+            {gameOverText && persistedGameId && (
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => onNavigate?.(`/review/${persistedGameId}`)}
+              >
+                Review Game
+              </button>
+            )}
           </div>
         </section>
       </aside>
