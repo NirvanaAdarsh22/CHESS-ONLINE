@@ -6,10 +6,11 @@ export const EVENTS = {
   PING_TEST: 'ping:test',
   SOCKET_ERROR: 'socket:error',
 
-  // Matchmaking (handlers owned by Game Logic)
+  // Matchmaking (socket layer in queue.handlers.js; queue rules in Game Logic's matchmaking.service)
   QUEUE_JOIN: 'queue:join',
   QUEUE_LEAVE: 'queue:leave',
   MATCH_FOUND: 'match:found',
+  QUEUE_AI_OFFER: 'queue:ai-offer', // S->C { waitMs, timeControl }: alone for 60 s, offer "Play AI instead"
 
   // Game (handlers owned by Realtime)
   GAME_JOIN: 'game:join',
