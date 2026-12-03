@@ -18,3 +18,66 @@ body {
 .status {
   line-height: 1.8;
 }
+
+.engine-check {
+  margin-top: 2rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid #35373c;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-bottom: 0.75rem;
+}
+
+.field input,
+.depth-field input,
+.level-field select {
+  padding: 0.45rem 0.6rem;
+  border-radius: 4px;
+  border: 1px solid #44474e;
+  background: #2b2d31;
+  color: #e6e6e6;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.depth-field,
+.level-field {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.depth-field input {
+  width: 4.5rem;
+}
+
+.controls button {
+  padding: 0.45rem 0.85rem;
+  border-radius: 4px;
+  border: 1px solid #555962;
+  background: #35373c;
+  color: #e6e6e6;
+  cursor: pointer;
+}
+
+.controls button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.error-text {
+  color: #f87171;
+}
+
+.muted {
+  color: #a1a1aa;
+}
