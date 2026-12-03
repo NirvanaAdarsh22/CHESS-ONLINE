@@ -6,10 +6,12 @@ export function PlayerPanel({
   rating,
   capturedPieces,
   clockDisplay,
+  incrementLabel,
   isActiveTurn,
 }) {
   const isWhite = color === 'w';
   const avatarText = isWhite ? 'W' : 'B';
+  const sideLabel = isWhite ? 'White' : 'Black';
 
   return (
     <div
@@ -27,6 +29,7 @@ export function PlayerPanel({
         <div className="player-meta">
           <div className="player-name-row">
             <span className="player-name">{username}</span>
+            <span className="side-badge">{sideLabel}</span>
             <span className="player-rating">({rating})</span>
             {isActiveTurn && <span className="turn-pill">Turn</span>}
           </div>
@@ -47,10 +50,12 @@ export function PlayerPanel({
 
       <div
         className={`chess-clock${isActiveTurn ? ' is-active' : ''}`}
-        aria-label={`${isWhite ? 'White' : 'Black'} UI demonstration clock ${clockDisplay}`}
+        aria-label={`${sideLabel} UI demonstration clock ${clockDisplay}${incrementLabel ? ` ${incrementLabel}` : ''}`}
       >
         <span className="clock-time">{clockDisplay}</span>
-        <span className="clock-tag">UI Demo</span>
+        <span className="clock-tag">
+          {incrementLabel ? `${incrementLabel} · UI Demo` : 'UI Demo'}
+        </span>
       </div>
     </div>
   );

@@ -3,27 +3,13 @@ import { ChessPiece, getPieceLabel } from './ChessPiece.jsx';
 export const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 export const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
 
-export function createInitialBoard() {
-  const backRank = ['r', 'n', 'b', 'q', 'k', 'b', 'n', 'r'];
-  const board = {};
-
-  for (let fileIdx = 0; fileIdx < 8; fileIdx += 1) {
-    const file = FILES[fileIdx];
-    board[`${file}8`] = { color: 'b', type: backRank[fileIdx] };
-    board[`${file}7`] = { color: 'b', type: 'p' };
-    board[`${file}2`] = { color: 'w', type: 'p' };
-    board[`${file}1`] = { color: 'w', type: backRank[fileIdx] };
-  }
-
-  return board;
-}
-
 export function ChessBoard({
   board,
   orientation = 'white',
   selectedSquare,
   destinationSquares,
   lastMove,
+  checkSquare,
   onSquareClick,
 }) {
   const rankIndices = orientation === 'white' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
@@ -49,17 +35,20 @@ export function ChessBoard({
           const isSelected = selectedSquare === square;
           const isDestination = destinationSquares.has(square);
           const isLastMove = lastMove?.from === square || lastMove?.to === square;
+          const isInCheck = checkSquare === square;
           const showRankLabel = fileIdx === leftFileIdx;
           const showFileLabel = rankIdx === bottomRankIdx;
 
-          const squareLabel = piece
+          const baseLabel = piece
             ? `${square}, ${getPieceLabel(piece)}`
             : `${square}, empty`;
+          const squareLabel = isInCheck ? `${baseLabel}, in check` : baseLabel;
 
           const classNames = [
             'board-square',
             isLight ? 'is-light' : 'is-dark',
             isLastMove ? 'is-last-move' : '',
+            isInCheck ? 'is-in-check' : '',
             isSelected ? 'is-selected' : '',
             isDestination ? (piece ? 'is-capture-target' : 'is-move-target') : '',
           ]

@@ -118,6 +118,9 @@ export default function App() {
         ) : route === '/game' ? (
           <GameRoomPage
             selectedControl={selectedControl}
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
             onBackToLobby={() => navigate('/')}
           />
         ) : (
