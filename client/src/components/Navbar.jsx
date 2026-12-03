@@ -6,10 +6,15 @@ export const NAV_ITEMS = [
   { id: 'review', label: 'Review', path: '/review' },
   { id: 'leaderboard', label: 'Leaderboard', path: '/leaderboard' },
   { id: 'profile', label: 'Profile', path: '/profile' },
-  { id: 'login', label: 'Sign In', path: '/login' },
 ];
 
-export function Navbar({ activeRoute, onNavigate, connectionBadge }) {
+export function Navbar({
+  activeRoute,
+  onNavigate,
+  connectionBadge,
+  currentUser,
+  onLogout,
+}) {
   const handleLinkClick = (event, path) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
       return;
@@ -37,9 +42,7 @@ export function Navbar({ activeRoute, onNavigate, connectionBadge }) {
 
         <nav className="nav-links" aria-label="Main navigation">
           {NAV_ITEMS.map((item) => {
-            const isActive =
-              activeRoute === item.path ||
-              (item.path === '/login' && activeRoute === '/signup');
+            const isActive = activeRoute === item.path;
             return (
               <a
                 key={item.id}
@@ -52,6 +55,34 @@ export function Navbar({ activeRoute, onNavigate, connectionBadge }) {
               </a>
             );
           })}
+
+          {currentUser ? (
+            <>
+              <a
+                href={`/u/${currentUser.username}`}
+                className={`nav-link${activeRoute === '/profile' ? ' is-active' : ''}`}
+                onClick={(event) => handleLinkClick(event, `/u/${currentUser.username}`)}
+              >
+                {currentUser.username}
+              </a>
+              <button
+                type="button"
+                className="nav-link"
+                onClick={onLogout}
+              >
+                Sign Out
+              </button>
+            </>
+          ) : (
+            <a
+              href="/login"
+              className={`nav-link${activeRoute === '/login' || activeRoute === '/signup' ? ' is-active' : ''}`}
+              aria-current={activeRoute === '/login' || activeRoute === '/signup' ? 'page' : undefined}
+              onClick={(event) => handleLinkClick(event, '/login')}
+            >
+              Sign In
+            </a>
+          )}
         </nav>
 
         <div className="connection-pill" role="status" aria-live="polite">

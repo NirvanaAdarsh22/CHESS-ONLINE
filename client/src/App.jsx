@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './lib/api.js';
-import { connectSocketWithAuth, socket } from './lib/socket.js';
+import { connectSocketWithAuth, reconnectSocketWithAuth, socket } from './lib/socket.js';
 import { Navbar } from './components/Navbar.jsx';
 import { LobbyPage } from './pages/LobbyPage.jsx';
 import { GameRoomPage } from './pages/GameRoomPage.jsx';
@@ -64,6 +64,7 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
+  const [currentUser, setCurrentUser] = useState(null);
 
   useEffect(() => {
     const onPopState = () => setLocationState(parseRoute(window.location.pathname));
@@ -73,6 +74,23 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    const token = localStorage.getItem('token');
+    if (token) {
+      api('/v1/auth/me')
+        .then((res) => {
+          if (active && res?.data?.user) {
+            setCurrentUser(res.data.user);
+          }
+        })
+        .catch(() => {
+          localStorage.removeItem('token');
+          if (active) {
+            setCurrentUser(null);
+            reconnectSocketWithAuth();
+          }
+        });
+    }
+
     api('/health')
       .then((data) => {
         if (active) setHealth(data);
@@ -91,7 +109,9 @@ export default function App() {
     };
     const onError = (err) => {
       if (!active) return;
-      if (err?.data?.code === 'UNAUTHORIZED') {
+      if (err?.data?.code === 'UNAUTHORIZED' || err?.data?.code === 'FORBIDDEN') {
+        localStorage.removeItem('token');
+        setCurrentUser(null);
         setSocketStatus('unauthorized');
         setLocationState(parseRoute('/login'));
         window.history.pushState({}, '', '/login');
@@ -124,6 +144,12 @@ export default function App() {
 
   const connectionBadge = getConnectionBadge(health, healthError, socketStatus);
   const goToLobby = () => navigate('/');
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    setCurrentUser(null);
+    reconnectSocketWithAuth();
+    navigate('/');
+  };
 
   const renderPage = () => {
     switch (locationState.route) {
@@ -151,9 +177,23 @@ export default function App() {
       case '/challenge':
         return <ChallengePage onBackToLobby={goToLobby} />;
       case '/login':
-        return <AuthPage mode="login" onNavigate={navigate} onBackToLobby={goToLobby} />;
+        return (
+          <AuthPage
+            mode="login"
+            onNavigate={navigate}
+            onBackToLobby={goToLobby}
+            onAuthSuccess={setCurrentUser}
+          />
+        );
       case '/signup':
-        return <AuthPage mode="signup" onNavigate={navigate} onBackToLobby={goToLobby} />;
+        return (
+          <AuthPage
+            mode="signup"
+            onNavigate={navigate}
+            onBackToLobby={goToLobby}
+            onAuthSuccess={setCurrentUser}
+          />
+        );
       case '/admin':
         return <AdminPage onBackToLobby={goToLobby} />;
       case '/dev':
@@ -184,6 +224,8 @@ export default function App() {
         activeRoute={locationState.route}
         onNavigate={navigate}
         connectionBadge={connectionBadge}
+        currentUser={currentUser}
+        onLogout={handleLogout}
       />
 
       <main className="main-content">{renderPage()}</main>

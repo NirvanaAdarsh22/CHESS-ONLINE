@@ -1,19 +1,21 @@
 import { useState } from 'react';
-import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
+import { api } from '../lib/api.js';
+import { reconnectSocketWithAuth } from '../lib/socket.js';
 
-export function AuthPage({ mode = 'login', onNavigate, onBackToLobby }) {
+export function AuthPage({ mode = 'login', onNavigate, onBackToLobby, onAuthSuccess }) {
   const isSignup = mode === 'signup';
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState({});
-  const [submitStatus, setSubmitStatus] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const validate = () => {
     const nextErrors = {};
-    if (isSignup && username.trim().length < 3) {
-      nextErrors.username = 'Username must be at least 3 characters.';
+    if (isSignup && (username.trim().length < 3 || username.trim().length > 24)) {
+      nextErrors.username = 'Username must be between 3 and 24 characters.';
     }
     if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       nextErrors.email = 'Enter a valid email address.';
@@ -25,15 +27,40 @@ export function AuthPage({ mode = 'login', onNavigate, onBackToLobby }) {
     return Object.keys(nextErrors).length === 0;
   };
 
-  const handleSubmit = (event) => {
+  const handleSubmit = async (event) => {
     event.preventDefault();
-    setSubmitStatus('');
-    if (!validate()) return;
+    setSubmitError('');
+    if (!validate() || submitting) return;
 
-    const endpoint = isSignup ? 'POST /api/v1/auth/register' : 'POST /api/v1/auth/login';
-    setSubmitStatus(
-      `Form validated on client. ${endpoint} is not implemented on the backend yet.`,
-    );
+    setSubmitting(true);
+    try {
+      const path = isSignup ? '/v1/auth/register' : '/v1/auth/login';
+      const payload = isSignup
+        ? { username: username.trim(), email: email.trim(), password }
+        : { email: email.trim(), password };
+
+      const response = await api(path, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      const { token, user } = response.data ?? {};
+      if (!token || !user) {
+        throw new Error('Authentication succeeded without a valid session payload.');
+      }
+
+      localStorage.setItem('token', token);
+      reconnectSocketWithAuth();
+      onAuthSuccess?.(user);
+      onNavigate?.('/');
+    } catch (err) {
+      if (err.details && typeof err.details === 'object') {
+        setErrors(err.details);
+      }
+      setSubmitError(err.message || 'Authentication failed.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -53,12 +80,6 @@ export function AuthPage({ mode = 'login', onNavigate, onBackToLobby }) {
             Back to Lobby
           </button>
         </div>
-
-        <IntegrationNotice
-          title="Auth Backend Endpoints Pending"
-          endpoint="POST /api/v1/auth/register, POST /api/v1/auth/login, GET /api/v1/auth/me"
-          details="Client-side validation and Bearer token storage (client/src/lib/api.js) are ready; backend auth routes and JWT socket handshake are not implemented yet."
-        />
 
         <form className="form-stack" noValidate onSubmit={handleSubmit}>
           {isSignup && (
@@ -117,14 +138,20 @@ export function AuthPage({ mode = 'login', onNavigate, onBackToLobby }) {
             {errors.password && <p className="field-error">{errors.password}</p>}
           </div>
 
-          {submitStatus && (
-            <div className="game-status-banner" role="status">
-              {submitStatus}
+          {submitError && (
+            <div className="game-status-banner is-check" role="alert">
+              {submitError}
             </div>
           )}
 
-          <button type="submit" className="primary-btn">
-            {isSignup ? 'Create Account' : 'Sign In'}
+          <button type="submit" className="primary-btn" disabled={submitting}>
+            {submitting
+              ? isSignup
+                ? 'Creating Account...'
+                : 'Signing In...'
+              : isSignup
+                ? 'Create Account'
+                : 'Sign In'}
           </button>
 
           <p className="auth-switch">
