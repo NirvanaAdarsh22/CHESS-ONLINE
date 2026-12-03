@@ -10,6 +10,7 @@ const TIME_CONTROLS = [
 export function LobbyPage({
   selectedControl: controlledTimeControl,
   onSelectControl,
+  onNavigate,
   health,
   healthError,
   socketStatus,
@@ -171,13 +172,38 @@ export function LobbyPage({
 
         <section className="panel" aria-labelledby="arena-sections-heading">
           <h2 id="arena-sections-heading" className="section-title">
-            Arena Roadmap
+            Arena Modes
           </h2>
-          <ul className="upcoming-list">
-            <li>Game Room: interactive board, clocks, move list, and chat</li>
-            <li>Profile: category ratings, match history, and PGN export</li>
-            <li>Game Review: position analysis, accuracy, and AI coach</li>
-          </ul>
+          <div className="quick-links-grid">
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => onNavigate?.('/ai')}
+            >
+              Play vs AI
+            </button>
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => onNavigate?.('/challenge')}
+            >
+              Challenge Friend
+            </button>
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => onNavigate?.('/watch')}
+            >
+              Watch Live
+            </button>
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => onNavigate?.('/admin')}
+            >
+              Admin
+            </button>
+          </div>
         </section>
       </aside>
     </div>

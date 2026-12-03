@@ -4,28 +4,37 @@ import { socket } from './lib/socket.js';
 import { Navbar } from './components/Navbar.jsx';
 import { LobbyPage } from './pages/LobbyPage.jsx';
 import { GameRoomPage } from './pages/GameRoomPage.jsx';
-import { PlaceholderPage } from './pages/PlaceholderPage.jsx';
+import { AiGamePage } from './pages/AiGamePage.jsx';
+import { ReviewPage } from './pages/ReviewPage.jsx';
+import { WatchPage } from './pages/WatchPage.jsx';
+import { ProfilePage } from './pages/ProfilePage.jsx';
+import { LeaderboardPage } from './pages/LeaderboardPage.jsx';
+import { ChallengePage } from './pages/ChallengePage.jsx';
+import { AuthPage } from './pages/AuthPage.jsx';
+import { AdminPage } from './pages/AdminPage.jsx';
 
-const ROUTES = {
-  '/': { id: 'lobby' },
-  '/game': { id: 'game' },
-  '/profile': {
-    id: 'profile',
-    title: 'Player Profile',
-    description:
-      'Category ratings, rating history, recent matches, and PGN export will live here.',
-  },
-  '/review': {
-    id: 'review',
-    title: 'Game Review',
-    description:
-      'Move-by-move engine evaluation, accuracy breakdown, and AI coaching will live here.',
-  },
-};
+const STATIC_ROUTES = new Set([
+  '/',
+  '/game',
+  '/ai',
+  '/review',
+  '/watch',
+  '/profile',
+  '/leaderboard',
+  '/challenge',
+  '/login',
+  '/signup',
+  '/admin',
+]);
 
 function normalizePath(pathname) {
   const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-  return Object.hasOwn(ROUTES, clean) ? clean : '/';
+  if (STATIC_ROUTES.has(clean)) return clean;
+  if (clean.startsWith('/game/')) return '/game';
+  if (clean.startsWith('/review/')) return '/review';
+  if (clean.startsWith('/watch/')) return '/watch';
+  if (clean.startsWith('/u/')) return '/profile';
+  return '/';
 }
 
 function getConnectionBadge(health, healthError, socketStatus) {
@@ -96,7 +105,51 @@ export default function App() {
   };
 
   const connectionBadge = getConnectionBadge(health, healthError, socketStatus);
-  const currentRoute = ROUTES[route];
+  const goToLobby = () => navigate('/');
+
+  const renderPage = () => {
+    switch (route) {
+      case '/game':
+        return (
+          <GameRoomPage
+            selectedControl={selectedControl}
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+            onBackToLobby={goToLobby}
+          />
+        );
+      case '/ai':
+        return <AiGamePage onBackToLobby={goToLobby} />;
+      case '/review':
+        return <ReviewPage onBackToLobby={goToLobby} />;
+      case '/watch':
+        return <WatchPage onBackToLobby={goToLobby} />;
+      case '/profile':
+        return <ProfilePage onBackToLobby={goToLobby} onNavigate={navigate} />;
+      case '/leaderboard':
+        return <LeaderboardPage onBackToLobby={goToLobby} />;
+      case '/challenge':
+        return <ChallengePage onBackToLobby={goToLobby} />;
+      case '/login':
+        return <AuthPage mode="login" onNavigate={navigate} onBackToLobby={goToLobby} />;
+      case '/signup':
+        return <AuthPage mode="signup" onNavigate={navigate} onBackToLobby={goToLobby} />;
+      case '/admin':
+        return <AdminPage onBackToLobby={goToLobby} />;
+      default:
+        return (
+          <LobbyPage
+            selectedControl={selectedControl}
+            onSelectControl={setSelectedControl}
+            onNavigate={navigate}
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+          />
+        );
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -106,35 +159,10 @@ export default function App() {
         connectionBadge={connectionBadge}
       />
 
-      <main className="main-content">
-        {route === '/' ? (
-          <LobbyPage
-            selectedControl={selectedControl}
-            onSelectControl={setSelectedControl}
-            health={health}
-            healthError={healthError}
-            socketStatus={socketStatus}
-          />
-        ) : route === '/game' ? (
-          <GameRoomPage
-            selectedControl={selectedControl}
-            health={health}
-            healthError={healthError}
-            socketStatus={socketStatus}
-            onBackToLobby={() => navigate('/')}
-          />
-        ) : (
-          <PlaceholderPage
-            route={route}
-            title={currentRoute.title}
-            description={currentRoute.description}
-            onBackToLobby={() => navigate('/')}
-          />
-        )}
-      </main>
+      <main className="main-content">{renderPage()}</main>
 
       <footer className="footer-bar">
-        Chess Arena · Frontend Shell &amp; Lobby
+        Chess Arena · Frontend Experience
       </footer>
     </div>
   );

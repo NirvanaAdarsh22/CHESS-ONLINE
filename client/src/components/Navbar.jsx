@@ -1,8 +1,12 @@
 export const NAV_ITEMS = [
   { id: 'lobby', label: 'Lobby', path: '/' },
   { id: 'game', label: 'Game Room', path: '/game' },
+  { id: 'ai', label: 'Play AI', path: '/ai' },
+  { id: 'watch', label: 'Watch', path: '/watch' },
+  { id: 'review', label: 'Review', path: '/review' },
+  { id: 'leaderboard', label: 'Leaderboard', path: '/leaderboard' },
   { id: 'profile', label: 'Profile', path: '/profile' },
-  { id: 'review', label: 'Game Review', path: '/review' },
+  { id: 'login', label: 'Sign In', path: '/login' },
 ];
 
 export function Navbar({ activeRoute, onNavigate, connectionBadge }) {
@@ -33,7 +37,9 @@ export function Navbar({ activeRoute, onNavigate, connectionBadge }) {
 
         <nav className="nav-links" aria-label="Main navigation">
           {NAV_ITEMS.map((item) => {
-            const isActive = activeRoute === item.path;
+            const isActive =
+              activeRoute === item.path ||
+              (item.path === '/login' && activeRoute === '/signup');
             return (
               <a
                 key={item.id}
