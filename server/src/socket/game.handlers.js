@@ -16,6 +16,30 @@ const PROMOTIONS = new Set(['q', 'r', 'b', 'n']);
 //  maxGamesPerSocket: a tab needs a handful of games at most (own game + a few spectated).
 export const LIMITS = { rate: { limit: 10, windowMs: 1000 }, maxGamesPerSocket: 10 };
 
+// Optional async loader for games this process doesn't have in memory (e.g. after a restart):
+// (gameId) => Promise<void>, expected to restore the live game if it is still active. Installed
+// by gameLogicBridge.js; concurrent requests for the same game share one load.
+let gameLoader = null;
+const loading = new Map();
+export function setGameLoader(fn) {
+  if (fn !== null && typeof fn !== 'function') throw new Error('Game loader must be a function');
+  gameLoader = fn;
+}
+
+async function findRoom(gameId) {
+  const room = getGameRoom(gameId);
+  if (room || !gameLoader) return room;
+  if (!loading.has(gameId)) {
+    const p = Promise.resolve()
+      .then(() => gameLoader(gameId))
+      .catch((err) => console.error(`[game] could not load ${gameId}:`, err.message))
+      .finally(() => loading.delete(gameId));
+    loading.set(gameId, p);
+  }
+  await loading.get(gameId);
+  return getGameRoom(gameId);
+}
+
 function parseGameId(payload) {
   const { gameId } = payload;
   if (typeof gameId !== 'string' || !GAME_ID_RE.test(gameId)) {
@@ -104,10 +128,12 @@ export function registerGameHandlers(socket) {
   onEvent(
     socket,
     EVENTS.GAME_JOIN,
-    (payload) => {
+    async (payload) => {
       const gameId = parseGameId(payload);
-      const room = getGameRoom(gameId);
+      const room = await findRoom(gameId);
       if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
+      // Disconnected while the game was loading: don't leave a ghost "connected" player behind.
+      if (socket.disconnected) return null;
 
       const alreadyInRoom = room.sockets.has(socket.id);
       if (!alreadyInRoom && !socket.data.gameIds.has(gameId)) {
@@ -134,9 +160,9 @@ export function registerGameHandlers(socket) {
   onEvent(
     socket,
     EVENTS.GAME_SYNC,
-    (payload) => {
+    async (payload) => {
       const gameId = parseGameId(payload);
-      const room = getGameRoom(gameId);
+      const room = await findRoom(gameId);
       if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
       const state = snapshotFor(room, socket);
       socket.emit(EVENTS.GAME_STATE, state);

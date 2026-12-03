@@ -94,6 +94,58 @@ export function startLiveGame({
   return games.get(id);
 }
 
+/**
+ * Rebuild a live game after a server restart from its persisted moves (Game Logic's Game doc).
+ * moves: [{ uci, timeLeftMs, at }] in play order. Idempotent: returns the existing live game.
+ *
+ * - The position is replayed with chess.js first; corrupt data throws and creates nothing.
+ * - Each side's clock is their last saved timeLeftMs (base time if they haven't moved). The side to
+ *   move restarts from that value: server downtime is not charged to either player.
+ * - Both players start as away (since now), so if one never returns the other can claim the win
+ *   after the grace period. Pending draw offers are not restored (they were never persisted).
+ */
+export function restoreLiveGame({ gameId, white, black, fen, timeControl, moves = [], startedAt, ...opts }) {
+  const id = String(gameId);
+  if (games.has(id)) return games.get(id);
+
+  const chess = fen ? new Chess(fen) : new Chess();
+  const records = moves.map((m) => {
+    const uci = String(m.uci);
+    const mv = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), ...(uci[4] ? { promotion: uci[4] } : {}) });
+    return {
+      san: mv.san,
+      uci: mv.lan,
+      fen: mv.after,
+      by: mv.color,
+      timeLeftMs: Number.isFinite(m.timeLeftMs) ? m.timeLeftMs : null,
+      at: m.at ? new Date(m.at).getTime() : null,
+    };
+  });
+
+  const game = startLiveGame({ gameId: id, white, black, fen, timeControl, ...opts });
+  const now = Date.now();
+  game.chess = chess;
+  game.moves = records;
+  if (startedAt) game.startedAt = new Date(startedAt).getTime();
+  if (game.clock) {
+    for (const colour of ['w', 'b']) {
+      const last = records.findLast((r) => r.by === colour);
+      if (last?.timeLeftMs !== null && last?.timeLeftMs !== undefined) game.clock[`${colour}Ms`] = last.timeLeftMs;
+    }
+    // White's first move is free: no clock runs until ply 1.
+    game.clock.running = records.length ? chess.turn() : null;
+    game.clock.lastMoveAt = records.length ? now : null;
+    scheduleFlag(game);
+  }
+  scheduleAbort(game); // abort window (plies 0-1) restarts from now
+  const room = getGameRoom(id);
+  if (room) room.away = { w: now, b: now };
+
+  const outcome = detectOutcome(chess); // persisted as ACTIVE but already over: finish it now
+  if (outcome) endGame(game, outcome, now);
+  return game;
+}
+
 export const getLiveGame = (gameId) => games.get(String(gameId)) ?? null;
 
 export function removeLiveGame(gameId) {
