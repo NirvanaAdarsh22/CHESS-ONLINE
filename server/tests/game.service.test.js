@@ -13,6 +13,10 @@ import {
   getPlayerColor,
   isGamePlayer,
   toPublicGame,
+  startGame,
+  finishGame,
+  resignGame,
+  abortGame,
 } from '../src/services/game.service.js';
 
 const TEST_DB_URI = 'mongodb://127.0.0.1:27017/chess-arena-test';
@@ -255,4 +259,41 @@ test('createGame infers omitted mode, supports CHALLENGE and AI white, and rejec
       }),
     (err) => err instanceof GameServiceError && err.code === 'VALIDATION_ERROR' && err.statusCode === 400
   );
+});
+
+test('startGame, finishGame, resignGame, and abortGame enforce valid state transitions', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  const g1 = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+  });
+  createdIds.push(g1._id);
+
+  const active = await startGame(g1._id);
+  assert.equal(active.status, 'ACTIVE');
+  assert.ok(active.startedAt);
+
+  const resigned = await resignGame(g1._id, whiteId);
+  assert.equal(resigned.status, 'FINISHED');
+  assert.equal(resigned.result, '0-1');
+  assert.equal(resigned.endReason, 'RESIGN');
+
+  await assert.rejects(
+    () => finishGame(g1._id, { result: '1-0', endReason: 'TIMEOUT' }),
+    (err) => err instanceof GameServiceError && err.code === 'GAME_OVER'
+  );
+
+  const g3 = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+  });
+  createdIds.push(g3._id);
+  const aborted = await abortGame(g3._id, { userId: blackId });
+  assert.equal(aborted.status, 'ABORTED');
+  assert.equal(aborted.rated, false);
+  assert.equal(aborted.endReason, 'ABORT');
 });

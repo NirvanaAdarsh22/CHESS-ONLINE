@@ -1,6 +1,11 @@
 import mongoose from 'mongoose';
 import { DEFAULT_POSITION } from 'chess.js';
-import Game, { GAME_MODES, TIME_CATEGORIES } from '../models/Game.js';
+import Game, {
+  END_REASONS,
+  GAME_MODES,
+  GAME_RESULTS,
+  TIME_CATEGORIES,
+} from '../models/Game.js';
 
 export const INITIAL_FEN = DEFAULT_POSITION;
 
@@ -12,6 +17,32 @@ export const TIME_CONTROLS = Object.freeze({
 });
 
 const OBJECT_ID_HEX_RE = /^[a-fA-F0-9]{24}$/;
+const TERMINAL_STATUSES = new Set(['FINISHED', 'ABORTED', 'VOIDED']);
+
+// In-memory per-game mutex queue so concurrent move/finish operations on one
+// game run sequentially before hitting MongoDB's atomic ply condition.
+const gameQueues = new Map();
+
+async function withGameLock(gameId, task) {
+  const key = gameId.toString();
+  const prev = gameQueues.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  gameQueues.set(key, chained);
+
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (gameQueues.get(key) === chained) {
+      gameQueues.delete(key);
+    }
+  }
+}
 
 /**
  * Structured error thrown by Game Service operations so HTTP controllers and
@@ -295,4 +326,165 @@ export async function getGameState(gameId) {
     throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
   }
   return toPublicGame(game);
+}
+
+/**
+ * Transitions a WAITING game to ACTIVE when both players are ready.
+ */
+export async function startGame(gameId) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  return withGameLock(id, async () => {
+    const game = await Game.findById(id);
+    if (!game) {
+      throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+    }
+    if (game.status !== 'WAITING') {
+      throw new GameServiceError(
+        TERMINAL_STATUSES.has(game.status) ? 'GAME_OVER' : 'INVALID_STATE',
+        `Cannot start game in status "${game.status}"`,
+        409
+      );
+    }
+
+    const updated = await Game.findOneAndUpdate(
+      { _id: id, status: 'WAITING' },
+      { $set: { status: 'ACTIVE', startedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new GameServiceError('INVALID_STATE', 'Game could not be started', 409);
+    }
+    return toPublicGame(updated);
+  });
+}
+
+/**
+ * Transitions an ACTIVE game to FINISHED for non-move outcomes (RESIGN,
+ * TIMEOUT, AGREEMENT, or explicit terminal status). Guarded by per-game lock
+ * and an atomic status === 'ACTIVE' condition.
+ */
+export async function finishGame(gameId, { result, endReason, endedAt } = {}) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  if (!GAME_RESULTS.includes(result)) {
+    throw new GameServiceError(
+      'VALIDATION_ERROR',
+      `Invalid game result: ${result}`,
+      400
+    );
+  }
+  if (!END_REASONS.includes(endReason) || endReason === 'ABORT') {
+    throw new GameServiceError(
+      'VALIDATION_ERROR',
+      `Invalid endReason for finished game: ${endReason}`,
+      400
+    );
+  }
+
+  return withGameLock(id, async () => {
+    const game = await Game.findById(id);
+    if (!game) {
+      throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+    }
+    if (TERMINAL_STATUSES.has(game.status)) {
+      throw new GameServiceError('GAME_OVER', 'Game is already over', 409);
+    }
+    if (game.status !== 'ACTIVE') {
+      throw new GameServiceError(
+        'INVALID_STATE',
+        `Only ACTIVE games can be finished (status: ${game.status})`,
+        409
+      );
+    }
+
+    const finishedAt = endedAt instanceof Date ? endedAt : new Date();
+    const updated = await Game.findOneAndUpdate(
+      { _id: id, status: 'ACTIVE' },
+      {
+        $set: {
+          status: 'FINISHED',
+          result,
+          endReason,
+          endedAt: finishedAt,
+        },
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      throw new GameServiceError('GAME_OVER', 'Game is already over', 409);
+    }
+
+    return toPublicGame(updated);
+  });
+}
+
+/**
+ * Allows an active human player to resign, awarding the win to the opponent.
+ */
+export async function resignGame(gameId, userId) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  const game = await Game.findById(id);
+  if (!game) {
+    throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+  }
+  const color = getPlayerColor(game, userId);
+  if (!color) {
+    throw new GameServiceError(
+      'NOT_A_PLAYER',
+      'User is not a player in this game',
+      403
+    );
+  }
+  const result = color === 'w' ? '0-1' : '1-0';
+  return finishGame(id, { result, endReason: 'RESIGN' });
+}
+
+/**
+ * Aborts a WAITING or early ACTIVE game (< 2 plies). Always unrated.
+ */
+export async function abortGame(gameId, { userId } = {}) {
+  const id = normalizeObjectId(gameId, 'gameId');
+  return withGameLock(id, async () => {
+    const game = await Game.findById(id);
+    if (!game) {
+      throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+    }
+    if (userId !== undefined && !isGamePlayer(game, userId)) {
+      throw new GameServiceError(
+        'NOT_A_PLAYER',
+        'User is not a player in this game',
+        403
+      );
+    }
+    if (TERMINAL_STATUSES.has(game.status)) {
+      throw new GameServiceError('GAME_OVER', 'Game is already over', 409);
+    }
+    if (game.moves.length >= 2) {
+      throw new GameServiceError(
+        'INVALID_STATE',
+        'Cannot abort a game after move 2 has started',
+        409
+      );
+    }
+
+    const updated = await Game.findOneAndUpdate(
+      { _id: id, status: { $in: ['WAITING', 'ACTIVE'] } },
+      {
+        $set: {
+          status: 'ABORTED',
+          rated: false,
+          result: null,
+          endReason: 'ABORT',
+          endedAt: new Date(),
+        },
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      throw new GameServiceError('GAME_OVER', 'Game is already over', 409);
+    }
+
+    return toPublicGame(updated);
+  });
 }
