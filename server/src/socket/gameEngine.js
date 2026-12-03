@@ -6,7 +6,7 @@ import { SocketError } from './utils.js';
 //
 // Every action receives a context: { gameId, userId, colour: 'w' | 'b', socketId, ...actionFields }
 //   move(ctx)       ctx also has { uci, promotion, moveNo }
-//   resign(ctx) | offerDraw(ctx) | acceptDraw(ctx) | abort(ctx)
+//   resign(ctx) | offerDraw(ctx) | acceptDraw(ctx) | abort(ctx) | claimWin(ctx)
 // Return value is sent to the caller's ack as `data`; throw SocketError to reject.
 // Broadcasting to the room (game:moved, game:over, ...) is done by the implementation via ./broadcast.js.
 
@@ -20,6 +20,7 @@ const defaults = {
   offerDraw: notImplemented('offerDraw'),
   acceptDraw: notImplemented('acceptDraw'),
   abort: notImplemented('abort'),
+  claimWin: notImplemented('claimWin'),
 };
 
 let engine = { ...defaults };

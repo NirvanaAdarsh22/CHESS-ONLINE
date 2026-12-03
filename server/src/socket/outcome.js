@@ -12,6 +12,7 @@ export const END_REASONS = {
   TIMEOUT: 'TIMEOUT',
   AGREEMENT: 'AGREEMENT',
   ABORTED: 'ABORTED',
+  ABANDONED: 'ABANDONED', // win claimed after the opponent stayed disconnected past the grace period
 };
 
 export const winFor = (colour) => (colour === 'w' ? RESULTS.WHITE : RESULTS.BLACK);

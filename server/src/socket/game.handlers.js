@@ -1,6 +1,7 @@
 import { EVENTS, ERROR_CODES, gameRoom } from './events.js';
 import { onEvent, SocketError } from './utils.js';
-import { getGameRoom, addSocket, removeSocket, viewerCount, roleOf, ROLES } from './gameRooms.js';
+import { getGameRoom, addSocket, removeSocket, viewerCount, roleOf, isConnected, ROLES } from './gameRooms.js';
+import { playerJoined, playerLeft, presenceOf } from './presence.js';
 import { requireUser } from './auth.js';
 import { getGameEngine } from './gameEngine.js';
 
@@ -56,11 +57,16 @@ const ACTIONS = [
   [EVENTS.GAME_DRAW_OFFER, 'offerDraw'],
   [EVENTS.GAME_DRAW_ACCEPT, 'acceptDraw'],
   [EVENTS.GAME_ABORT, 'abort'],
+  [EVENTS.GAME_CLAIM_WIN, 'claimWin'],
 ];
 
 function leave(socket, gameId) {
   const room = getGameRoom(gameId);
-  if (room) removeSocket(room, socket.id);
+  if (room) {
+    const role = room.sockets.get(socket.id)?.role;
+    removeSocket(room, socket.id);
+    if (role) playerLeft(room, role);
+  }
   socket.leave(gameRoom(gameId));
   socket.data.gameIds.delete(gameId);
 }
@@ -78,11 +84,20 @@ export function registerGameHandlers(socket) {
       const room = getGameRoom(gameId);
       if (!room) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
 
+      const alreadyInRoom = room.sockets.has(socket.id);
+      const wasConnected = isConnected(room, roleOf(room, socket.data.userId));
       const role = addSocket(room, socket.id, socket.data.userId);
       socket.join(gameRoom(gameId));
       socket.data.gameIds.add(gameId);
+      if (!alreadyInRoom) playerJoined(room, role, wasConnected);
 
-      return { gameId, role, players: { w: room.white, b: room.black }, viewers: viewerCount(room) };
+      return {
+        gameId,
+        role,
+        players: { w: room.white, b: room.black },
+        viewers: viewerCount(room),
+        presence: presenceOf(room),
+      };
     },
     gameOpts,
   );

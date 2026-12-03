@@ -1,7 +1,7 @@
 import { Chess } from 'chess.js';
 import { EVENTS, ERROR_CODES } from './events.js';
 import { SocketError } from './utils.js';
-import { createGameRoom } from './gameRooms.js';
+import { createGameRoom, getGameRoom } from './gameRooms.js';
 import { toGame } from './broadcast.js';
 import { createClock, clockSnapshot, flagged, msUntilFlag, pressClock, stopClock } from './clock.js';
 import { detectOutcome, timeoutOutcome, winFor, other, RESULTS, END_REASONS } from './outcome.js';
@@ -17,6 +17,9 @@ export const STATUS = { ACTIVE: 'ACTIVE', FINISHED: 'FINISHED', ABORTED: 'ABORTE
 
 const games = new Map(); // gameId -> state
 
+// SPEC: after the opponent has been disconnected for more than 60 s, the connected player may claim the win.
+export const RECONNECT_GRACE_MS = 60000;
+
 // Game Logic hook: persist the finished game and update ratings. Receives a summary
 // (see endGame) and may return { w, b } rating deltas (or a Promise of them) for game:over.
 let gameEndHandler = null;
@@ -31,7 +34,15 @@ export function setGameEndHandler(fn) {
  * timeControl: { baseMs, incMs } (SPEC time controls); omit for an untimed game.
  * abortWindowMs: time allowed for each side's first move before the game is aborted.
  */
-export function startLiveGame({ gameId, white, black, fen, timeControl, abortWindowMs = env.ABORT_WINDOW_MS }) {
+export function startLiveGame({
+  gameId,
+  white,
+  black,
+  fen,
+  timeControl,
+  abortWindowMs = env.ABORT_WINDOW_MS,
+  reconnectGraceMs = RECONNECT_GRACE_MS,
+}) {
   const id = String(gameId);
   if (!games.has(id)) {
     const clock = timeControl ? createClock(timeControl) : null; // validates before anything is created
@@ -47,6 +58,7 @@ export function startLiveGame({ gameId, white, black, fen, timeControl, abortWin
       flagTimer: null,
       abortWindowMs,
       abortTimer: null,
+      reconnectGraceMs,
       drawOffer: null, // colour with a pending draw offer
       result: null,
       endReason: null,
@@ -296,4 +308,18 @@ export function abort({ gameId }) {
   }
   endGame(game, { result: null, reason: END_REASONS.ABORTED, status: STATUS.ABORTED }, now);
   return { result: null, reason: END_REASONS.ABORTED };
+}
+
+// Opponent's last tab left the room more than reconnectGraceMs ago (presence.js tracks it).
+export function claimWin({ gameId, colour }) {
+  const { game, now } = activeGame(gameId);
+  const since = getGameRoom(game.gameId)?.away[other(colour)] ?? null;
+  if (since === null) throw new SocketError(ERROR_CODES.BAD_REQUEST, 'Opponent is connected');
+  const claimableAt = since + game.reconnectGraceMs;
+  if (now < claimableAt) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, `Opponent can still reconnect (claimable at ${claimableAt})`);
+  }
+  const outcome = { result: winFor(colour), reason: END_REASONS.ABANDONED };
+  endGame(game, outcome, now);
+  return outcome;
 }

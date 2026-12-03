@@ -4,7 +4,7 @@ import { EVENTS, userRoom } from './events.js';
 import { socketAuth } from './auth.js';
 import { registerGameHandlers } from './game.handlers.js';
 import { setGameEngine } from './gameEngine.js';
-import { applyMove, resign, offerDraw, acceptDraw, abort } from './liveGames.js';
+import { applyMove, resign, offerDraw, acceptDraw, abort, claimWin } from './liveGames.js';
 
 let io = null;
 
@@ -30,7 +30,7 @@ export function initSocket(httpServer) {
 
   io.use(socketAuth);
   // Server-authoritative game actions (socket/liveGames.js)
-  setGameEngine({ move: applyMove, resign, offerDraw, acceptDraw, abort });
+  setGameEngine({ move: applyMove, resign, offerDraw, acceptDraw, abort, claimWin });
 
   io.on('connection', (socket) => {
     const { userId } = socket.data;

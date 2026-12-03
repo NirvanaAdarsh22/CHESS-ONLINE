@@ -23,6 +23,7 @@ export const EVENTS = {
   GAME_DRAW_ACCEPT: 'game:draw-accept',
   GAME_DRAW_OFFERED: 'game:draw-offered', // S->C { gameId, by, serverTs }
   GAME_ABORT: 'game:abort',
+  GAME_CLAIM_WIN: 'game:claim-win', // C->S { gameId }: opponent away longer than the grace period
   GAME_OVER: 'game:over',
   OPPONENT_STATUS: 'opponent:status',
 

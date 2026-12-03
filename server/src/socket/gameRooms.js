@@ -16,6 +16,7 @@ export function createGameRoom({ gameId, white, black }) {
       white: white == null ? null : String(white),
       black: black == null ? null : String(black),
       sockets: new Map(), // socketId -> { userId, role }
+      away: { w: null, b: null }, // when a player's last socket left (null = connected / never joined)
       createdAt: Date.now(),
     });
   }
@@ -44,3 +45,6 @@ export const connectedSockets = (room, role) =>
   [...room.sockets].filter(([, s]) => s.role === role).map(([id]) => id);
 
 export const viewerCount = (room) => connectedSockets(room, ROLES.SPECTATOR).length;
+
+// A player counts as connected while at least one of their tabs is in the room.
+export const isConnected = (room, colour) => connectedSockets(room, colour).length > 0;
