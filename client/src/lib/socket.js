@@ -11,6 +11,15 @@ export function connectSocketWithAuth() {
   }
 }
 
+export function reconnectSocketWithAuth() {
+  const token = localStorage.getItem('token');
+  socket.auth = token ? { token } : {};
+  if (socket.connected) {
+    socket.disconnect();
+  }
+  socket.connect();
+}
+
 export function emitWithAck(event, payload = {}, timeoutMs = 5000) {
   return new Promise((resolve) => {
     if (!socket.connected) {
