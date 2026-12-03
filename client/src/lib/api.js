@@ -1,7 +1,17 @@
-// Small fetch wrapper. Relative URLs go through the Vite proxy in development.
+// Small fetch wrapper. Relative /api URLs use Vite's dev proxy locally;
+// production builds (e.g. Vercel) target VITE_SERVER_URL when configured.
+const API_ORIGIN =
+  import.meta.env.PROD && import.meta.env.VITE_SERVER_URL
+    ? import.meta.env.VITE_SERVER_URL.replace(/\/+$/, '')
+    : '';
+
+export function getApiUrl(path) {
+  return `${API_ORIGIN}/api${path}`;
+}
+
 export async function api(path, options = {}) {
   const token = localStorage.getItem('token');
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(getApiUrl(path), {
     ...options,
     headers: {
       'Content-Type': 'application/json',

@@ -80,9 +80,10 @@ export function GameRoomPage({
   healthError,
   socketStatus,
   onBackToLobby,
+  onNavigate,
 }) {
   if (gameId) {
-    return <LiveGameView gameId={gameId} onBackToLobby={onBackToLobby} />;
+    return <LiveGameView gameId={gameId} onBackToLobby={onBackToLobby} onNavigate={onNavigate} />;
   }
 
   return (

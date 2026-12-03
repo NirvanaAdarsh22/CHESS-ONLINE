@@ -56,6 +56,17 @@ export function Navbar({
             );
           })}
 
+          {currentUser?.role === 'ADMIN' && (
+            <a
+              href="/admin"
+              className={`nav-link${activeRoute === '/admin' ? ' is-active' : ''}`}
+              aria-current={activeRoute === '/admin' ? 'page' : undefined}
+              onClick={(event) => handleLinkClick(event, '/admin')}
+            >
+              Admin
+            </a>
+          )}
+
           {currentUser ? (
             <>
               <a

@@ -45,6 +45,9 @@ function parseRoute(pathname) {
   if (clean.startsWith('/u/')) {
     return { route: '/profile', param: clean.slice(3), fullPath: clean };
   }
+  if (clean.startsWith('/challenge/')) {
+    return { route: '/challenge', param: clean.slice(11), fullPath: clean };
+  }
   return { route: '/', param: null, fullPath: '/' };
 }
 
@@ -162,20 +165,53 @@ export default function App() {
             healthError={healthError}
             socketStatus={socketStatus}
             onBackToLobby={goToLobby}
+            onNavigate={navigate}
           />
         );
       case '/ai':
-        return <AiGamePage onBackToLobby={goToLobby} />;
+        return (
+          <AiGamePage
+            currentUser={currentUser}
+            onBackToLobby={goToLobby}
+            onNavigate={navigate}
+          />
+        );
       case '/review':
-        return <ReviewPage onBackToLobby={goToLobby} />;
+        return (
+          <ReviewPage
+            gameId={locationState.param}
+            currentUser={currentUser}
+            onBackToLobby={goToLobby}
+          />
+        );
       case '/watch':
-        return <WatchPage gameId={locationState.param} onBackToLobby={goToLobby} />;
+        return (
+          <WatchPage
+            gameId={locationState.param}
+            onBackToLobby={goToLobby}
+            onNavigate={navigate}
+          />
+        );
       case '/profile':
-        return <ProfilePage onBackToLobby={goToLobby} onNavigate={navigate} />;
+        return (
+          <ProfilePage
+            username={locationState.param}
+            currentUser={currentUser}
+            onBackToLobby={goToLobby}
+            onNavigate={navigate}
+          />
+        );
       case '/leaderboard':
-        return <LeaderboardPage onBackToLobby={goToLobby} />;
+        return <LeaderboardPage onBackToLobby={goToLobby} onNavigate={navigate} />;
       case '/challenge':
-        return <ChallengePage onBackToLobby={goToLobby} />;
+        return (
+          <ChallengePage
+            token={locationState.param}
+            currentUser={currentUser}
+            onBackToLobby={goToLobby}
+            onNavigate={navigate}
+          />
+        );
       case '/login':
         return (
           <AuthPage
@@ -195,7 +231,7 @@ export default function App() {
           />
         );
       case '/admin':
-        return <AdminPage onBackToLobby={goToLobby} />;
+        return <AdminPage currentUser={currentUser} onBackToLobby={goToLobby} />;
       case '/dev':
         return (
           <DevStockfishPage

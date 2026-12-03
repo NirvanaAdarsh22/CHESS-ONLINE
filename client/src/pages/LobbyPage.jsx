@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { api } from '../lib/api.js';
 import { emitWithAck, socket } from '../lib/socket.js';
 
 const TIME_CONTROLS = [
@@ -26,6 +27,19 @@ export function LobbyPage({
   const [queueBand, setQueueBand] = useState(null);
   const [queueError, setQueueError] = useState('');
   const [aiOffer, setAiOffer] = useState(null);
+  const [liveGames, setLiveGames] = useState([]);
+
+  useEffect(() => {
+    let active = true;
+    api('/v1/games/live')
+      .then((res) => {
+        if (active) setLiveGames((res.data?.items ?? []).slice(0, 5));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isSearching) {
@@ -280,6 +294,36 @@ export function LobbyPage({
               Stockfish /dev
             </button>
           </div>
+        </section>
+
+        <section className="panel" aria-labelledby="lobby-live-heading">
+          <h2 id="lobby-live-heading" className="section-title">
+            Live Games ({liveGames.length})
+          </h2>
+          {liveGames.length === 0 ? (
+            <p className="sim-note">No live matches right now.</p>
+          ) : (
+            <div className="form-stack">
+              {liveGames.map((g) => (
+                <div
+                  key={g.id}
+                  className="status-row"
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}
+                >
+                  <span className="status-key" style={{ fontSize: '0.82rem' }}>
+                    {g.white?.username} vs {g.black?.username}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => onNavigate?.(`/watch/${g.id}`)}
+                  >
+                    Watch
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </aside>
     </div>
