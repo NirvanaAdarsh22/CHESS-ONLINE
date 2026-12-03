@@ -21,6 +21,7 @@ export const EVENTS = {
   GAME_RESIGN: 'game:resign',
   GAME_DRAW_OFFER: 'game:draw-offer',
   GAME_DRAW_ACCEPT: 'game:draw-accept',
+  GAME_DRAW_OFFERED: 'game:draw-offered', // S->C { gameId, by, serverTs }
   GAME_ABORT: 'game:abort',
   GAME_OVER: 'game:over',
   OPPONENT_STATUS: 'opponent:status',

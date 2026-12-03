@@ -4,6 +4,8 @@ import { SocketError } from './utils.js';
 import { createGameRoom } from './gameRooms.js';
 import { toGame } from './broadcast.js';
 import { createClock, clockSnapshot, flagged, msUntilFlag, pressClock, stopClock } from './clock.js';
+import { detectOutcome, timeoutOutcome, winFor, other, RESULTS, END_REASONS } from './outcome.js';
+import { env } from '../config/env.js';
 
 // Server-authoritative live game state. applyMove() is the ONLY way a live game's position changes.
 //
@@ -15,26 +17,44 @@ export const STATUS = { ACTIVE: 'ACTIVE', FINISHED: 'FINISHED', ABORTED: 'ABORTE
 
 const games = new Map(); // gameId -> state
 
+// Game Logic hook: persist the finished game and update ratings. Receives a summary
+// (see endGame) and may return { w, b } rating deltas (or a Promise of them) for game:over.
+let gameEndHandler = null;
+export function setGameEndHandler(fn) {
+  if (fn !== null && typeof fn !== 'function') throw new Error('Game end handler must be a function');
+  gameEndHandler = fn;
+}
+
 /**
  * Called by Game Logic after the game document exists (matchmaking / challenge).
  * Creates the socket room and the live position. Idempotent per gameId.
  * timeControl: { baseMs, incMs } (SPEC time controls); omit for an untimed game.
+ * abortWindowMs: time allowed for each side's first move before the game is aborted.
  */
-export function startLiveGame({ gameId, white, black, fen, timeControl }) {
+export function startLiveGame({ gameId, white, black, fen, timeControl, abortWindowMs = env.ABORT_WINDOW_MS }) {
   const id = String(gameId);
   if (!games.has(id)) {
     const clock = timeControl ? createClock(timeControl) : null; // validates before anything is created
     createGameRoom({ gameId: id, white, black });
-    games.set(id, {
+    const game = {
       gameId: id,
+      white: white == null ? null : String(white),
+      black: black == null ? null : String(black),
       chess: fen ? new Chess(fen) : new Chess(),
       moves: [], // { san, uci, fen, by, timeLeftMs, at }
       status: STATUS.ACTIVE,
       clock,
       flagTimer: null,
+      abortWindowMs,
+      abortTimer: null,
+      drawOffer: null, // colour with a pending draw offer
       result: null,
       endReason: null,
-    });
+      ratingDelta: null,
+      startedAt: Date.now(),
+    };
+    games.set(id, game);
+    scheduleAbort(game);
   }
   return games.get(id);
 }
@@ -43,32 +63,96 @@ export const getLiveGame = (gameId) => games.get(String(gameId)) ?? null;
 
 export function removeLiveGame(gameId) {
   const game = getLiveGame(gameId);
-  if (game) clearTimeout(game.flagTimer);
+  if (game) clearTimers(game);
   return games.delete(String(gameId));
 }
 
-// Minimal game end (Step 6: timeout). Idempotent; later steps add the other end conditions.
-function endGame(game, { result, reason }, now = Date.now()) {
-  if (game.status !== STATUS.ACTIVE) return;
-  game.status = STATUS.FINISHED;
+function clearTimers(game) {
+  clearTimeout(game.flagTimer);
+  clearTimeout(game.abortTimer);
+  game.flagTimer = null;
+  game.abortTimer = null;
+}
+
+/**
+ * The only way a live game ends. Idempotent: only the first call for a game has effect.
+ * State changes synchronously (no further moves are possible), then the Game Logic hook runs
+ * and game:over is broadcast with its rating deltas. Returns a Promise for tests.
+ */
+function endGame(game, { result, reason, status = STATUS.FINISHED }, now = Date.now()) {
+  if (game.status !== STATUS.ACTIVE) return Promise.resolve();
+  game.status = status;
   game.result = result;
   game.endReason = reason;
-  clearTimeout(game.flagTimer);
-  game.flagTimer = null;
+  game.drawOffer = null;
+  clearTimers(game);
   if (game.clock) stopClock(game.clock, now);
+  const clocks = game.clock ? clockSnapshot(game.clock, now) : null;
 
-  toGame(game.gameId, EVENTS.GAME_OVER, {
+  const summary = {
     gameId: game.gameId,
+    white: game.white,
+    black: game.black,
+    status,
     result,
     reason,
-    clocks: game.clock ? clockSnapshot(game.clock, now) : null,
-    serverTs: now,
-  });
+    moves: game.moves.map((m) => ({ ...m })),
+    pgn: game.chess.pgn(),
+    fen: game.chess.fen(),
+    timeControl: game.clock ? { baseMs: game.clock.baseMs, incMs: game.clock.incMs } : null,
+    clocks,
+    startedAt: game.startedAt,
+    endedAt: now,
+  };
+
+  return Promise.resolve()
+    .then(() => (gameEndHandler ? gameEndHandler(summary) : null))
+    .catch((err) => {
+      console.error(`[game] end handler failed for ${game.gameId}:`, err);
+      return null;
+    })
+    .then((ratingDelta) => {
+      game.ratingDelta = ratingDelta ?? null;
+      toGame(game.gameId, EVENTS.GAME_OVER, {
+        gameId: game.gameId,
+        status,
+        result,
+        reason,
+        ratingDelta: game.ratingDelta,
+        clocks,
+        serverTs: now,
+      });
+    });
 }
 
 function endOnTimeout(game, now) {
-  const loser = game.clock.running;
-  endGame(game, { result: loser === 'w' ? '0-1' : '1-0', reason: 'TIMEOUT' }, now);
+  return endGame(game, timeoutOutcome(game.chess, game.clock.running), now);
+}
+
+// SPEC: no first move within the abort window -> ABORTED (unrated). Applies to each side's
+// first move (plies 0 and 1); rescheduled after every move, cleared from move 2 on.
+function scheduleAbort(game) {
+  clearTimeout(game.abortTimer);
+  game.abortTimer = null;
+  if (game.status !== STATUS.ACTIVE || game.moves.length >= 2 || !(game.abortWindowMs > 0)) return;
+
+  const plyAtSchedule = game.moves.length;
+  game.abortTimer = setTimeout(() => {
+    if (game.status === STATUS.ACTIVE && game.moves.length === plyAtSchedule) {
+      endGame(game, { result: null, reason: END_REASONS.ABORTED, status: STATUS.ABORTED });
+    }
+  }, game.abortWindowMs);
+  game.abortTimer.unref?.();
+}
+
+// Common precondition for every action: ends the game first if a flag has fallen.
+function activeGame(gameId) {
+  const game = getLiveGame(gameId);
+  if (!game) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
+  const now = Date.now();
+  if (game.status === STATUS.ACTIVE && game.clock && flagged(game.clock, now)) endOnTimeout(game, now);
+  if (game.status !== STATUS.ACTIVE) throw new SocketError(ERROR_CODES.GAME_OVER, 'Game is over');
+  return { game, now };
 }
 
 // One timer per game, set to fire when the running side's time hits zero, so a player who
@@ -102,6 +186,8 @@ export function getGameState(gameId) {
     status: game.status,
     result: game.result,
     endReason: game.endReason,
+    ratingDelta: game.ratingDelta,
+    drawOffer: game.drawOffer,
     clocks: game.clock ? clockSnapshot(game.clock, now) : null,
     clockRunning: game.clock?.running ?? null,
     timeControl: game.clock ? { baseMs: game.clock.baseMs, incMs: game.clock.incMs } : null,
@@ -127,13 +213,8 @@ function findLegalMove(chess, from, to, promotion) {
  * to be an authenticated player of this game with colour ctx.colour.
  */
 export function applyMove({ gameId, colour, uci, promotion, moveNo }) {
-  const game = getLiveGame(gameId);
-  if (!game) throw new SocketError(ERROR_CODES.NOT_FOUND, 'Game not found');
-
   // Server time only. A flag that fell before this event ends the game, whoever sent it.
-  const now = Date.now();
-  if (game.status === STATUS.ACTIVE && game.clock && flagged(game.clock, now)) endOnTimeout(game, now);
-  if (game.status !== STATUS.ACTIVE) throw new SocketError(ERROR_CODES.GAME_OVER, 'Game is over');
+  const { game, now } = activeGame(gameId);
 
   const { chess } = game;
   if (colour !== chess.turn()) throw new SocketError(ERROR_CODES.NOT_YOUR_TURN, 'Not your turn');
@@ -158,6 +239,9 @@ export function applyMove({ gameId, colour, uci, promotion, moveNo }) {
     at: now,
   };
   game.moves.push(record);
+  // A move by the player who received a draw offer declines it.
+  if (game.drawOffer && game.drawOffer !== colour) game.drawOffer = null;
+  scheduleAbort(game);
 
   const payload = {
     gameId: game.gameId,
@@ -170,5 +254,46 @@ export function applyMove({ gameId, colour, uci, promotion, moveNo }) {
     serverTs: now,
   };
   toGame(game.gameId, EVENTS.GAME_MOVED, payload);
+
+  // Checkmate / stalemate / repetition / 50-move / insufficient material. game:over follows game:moved.
+  const outcome = detectOutcome(chess);
+  if (outcome) endGame(game, outcome, now);
   return payload;
+}
+
+// ---- Other engine actions (ctx from the socket guard: authenticated player, colour known) ----
+
+export function resign({ gameId, colour }) {
+  const { game, now } = activeGame(gameId);
+  const outcome = { result: winFor(other(colour)), reason: END_REASONS.RESIGN };
+  endGame(game, outcome, now);
+  return outcome;
+}
+
+export function offerDraw({ gameId, colour }) {
+  const { game, now } = activeGame(gameId);
+  // Offering while the opponent's offer is pending means both agree.
+  if (game.drawOffer === other(colour)) return acceptDraw({ gameId, colour });
+  game.drawOffer = colour;
+  toGame(game.gameId, EVENTS.GAME_DRAW_OFFERED, { gameId: game.gameId, by: colour, serverTs: now });
+  return { offered: true };
+}
+
+export function acceptDraw({ gameId, colour }) {
+  const { game, now } = activeGame(gameId);
+  if (game.drawOffer !== other(colour)) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'No draw offer from your opponent');
+  }
+  const outcome = { result: RESULTS.DRAW, reason: END_REASONS.AGREEMENT };
+  endGame(game, outcome, now);
+  return outcome;
+}
+
+export function abort({ gameId }) {
+  const { game, now } = activeGame(gameId);
+  if (game.moves.length >= 2) {
+    throw new SocketError(ERROR_CODES.BAD_REQUEST, 'A game can only be aborted before move 2');
+  }
+  endGame(game, { result: null, reason: END_REASONS.ABORTED, status: STATUS.ABORTED }, now);
+  return { result: null, reason: END_REASONS.ABORTED };
 }
