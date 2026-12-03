@@ -14,6 +14,31 @@ const SCORE_BY_RESULT = Object.freeze({
 
 const OBJECT_ID_HEX_RE = /^[a-fA-F0-9]{24}$/;
 
+// Serializes rating persistence per gameId in standalone mode so concurrent
+// calls or retries cannot overlap while rolling back or committing.
+const ratingLocks = new Map();
+
+async function withRatingLock(gameId, task) {
+  const key = gameId.toString();
+  const prev = ratingLocks.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  ratingLocks.set(key, chained);
+
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (ratingLocks.get(key) === chained) {
+      ratingLocks.delete(key);
+    }
+  }
+}
+
 function normalizeObjectId(value, fieldName) {
   if (value instanceof mongoose.Types.ObjectId) {
     return value.toString();
@@ -150,14 +175,104 @@ async function resolveStartingRatings(game, explicitRatings, session) {
   };
 }
 
-async function persistRatingChanges({
+async function applyUserUpdates({ game, calc, updateUsers, session = null }) {
+  const category = game.timeControl.category;
+
+  if (typeof updateUsers === 'function') {
+    await updateUsers(
+      {
+        gameId: game._id.toString(),
+        category,
+        result: game.result,
+        white: {
+          userId: game.white.toString(),
+          ratingBefore: calc.ratingBefore.w,
+          ratingAfter: calc.ratingAfter.w,
+          ratingDelta: calc.ratingDelta.w,
+        },
+        black: {
+          userId: game.black.toString(),
+          ratingBefore: calc.ratingBefore.b,
+          ratingAfter: calc.ratingAfter.b,
+          ratingDelta: calc.ratingDelta.b,
+        },
+      },
+      session
+    );
+    return { whiteUpdated: false, blackUpdated: false };
+  }
+
+  const UserModel = mongoose.models.User;
+  if (!UserModel) {
+    throw new GameServiceError(
+      'USER_MODEL_UNAVAILABLE',
+      'Cannot apply ratings: User model is not registered and no updateUsers handler was provided',
+      503
+    );
+  }
+
+  const wOutcome = game.result === '1-0' ? 'wins' : game.result === '0-1' ? 'losses' : 'draws';
+  const bOutcome = game.result === '0-1' ? 'wins' : game.result === '1-0' ? 'losses' : 'draws';
+  const sessionOpt = session ? { session } : {};
+
+  if (session) {
+    await Promise.all([
+      UserModel.updateOne(
+        { _id: game.white },
+        {
+          $set: { [`ratings.${category}`]: calc.ratingAfter.w },
+          $inc: { [`stats.${category}.${wOutcome}`]: 1 },
+        },
+        sessionOpt
+      ),
+      UserModel.updateOne(
+        { _id: game.black },
+        {
+          $set: { [`ratings.${category}`]: calc.ratingAfter.b },
+          $inc: { [`stats.${category}.${bOutcome}`]: 1 },
+        },
+        sessionOpt
+      ),
+    ]);
+    return { whiteUpdated: true, blackUpdated: true };
+  }
+
+  // Track each user update individually on standalone mongod so a failure on
+  // the second write can revert the first write during rollback.
+  let whiteUpdated = false;
+  let blackUpdated = false;
+  try {
+    await UserModel.updateOne(
+      { _id: game.white },
+      {
+        $set: { [`ratings.${category}`]: calc.ratingAfter.w },
+        $inc: { [`stats.${category}.${wOutcome}`]: 1 },
+      }
+    );
+    whiteUpdated = true;
+
+    await UserModel.updateOne(
+      { _id: game.black },
+      {
+        $set: { [`ratings.${category}`]: calc.ratingAfter.b },
+        $inc: { [`stats.${category}.${bOutcome}`]: 1 },
+      }
+    );
+    blackUpdated = true;
+    return { whiteUpdated, blackUpdated };
+  } catch (err) {
+    err._ratingRollbackState = { whiteUpdated, blackUpdated, wOutcome, bOutcome };
+    throw err;
+  }
+}
+
+async function persistRatingChangesInTransaction({
   game,
   calc,
   at,
   updateUsers,
-  session = null,
+  session,
 }) {
-  const queryOpts = session ? { session, returnDocument: 'after' } : { returnDocument: 'after' };
   const updatedGame = await Game.findOneAndUpdate(
     {
       _id: game._id,
@@ -172,7 +287,7 @@ async function persistRatingChanges({
         ratingDelta: calc.ratingDelta,
       },
     },
-    queryOpts
+    { session, returnDocument: 'after' }
   );
 
   if (!updatedGame) {
@@ -197,154 +312,246 @@ async function persistRatingChanges({
     },
   ];
 
-  // Upsert by unique (gameId, userId) so retries remain idempotent.
   for (const row of historyRows) {
     await RatingHistory.updateOne(
       { gameId: row.gameId, userId: row.userId },
       { $setOnInsert: row },
-      { upsert: true, ...(session ? { session } : {}) }
+      { upsert: true, session }
     );
   }
 
-  if (typeof updateUsers === 'function') {
-    await updateUsers(
-      {
-        gameId: game._id.toString(),
-        category,
-        result: game.result,
-        white: {
-          userId: game.white.toString(),
-          ratingBefore: calc.ratingBefore.w,
-          ratingAfter: calc.ratingAfter.w,
-          ratingDelta: calc.ratingDelta.w,
-        },
-        black: {
-          userId: game.black.toString(),
-          ratingBefore: calc.ratingBefore.b,
-          ratingAfter: calc.ratingAfter.b,
-          ratingDelta: calc.ratingDelta.b,
-        },
-      },
-      session
-    );
-  } else if (mongoose.models.User) {
-    const UserModel = mongoose.models.User;
-    const wOutcome = game.result === '1-0' ? 'wins' : game.result === '0-1' ? 'losses' : 'draws';
-    const bOutcome = game.result === '0-1' ? 'wins' : game.result === '1-0' ? 'losses' : 'draws';
-    const sessionOpt = session ? { session } : {};
-
-    await Promise.all([
-      UserModel.updateOne(
-        { _id: game.white },
-        {
-          $set: { [`ratings.${category}`]: calc.ratingAfter.w },
-          $inc: { [`stats.${category}.${wOutcome}`]: 1 },
-        },
-        sessionOpt
-      ),
-      UserModel.updateOne(
-        { _id: game.black },
-        {
-          $set: { [`ratings.${category}`]: calc.ratingAfter.b },
-          $inc: { [`stats.${category}.${bOutcome}`]: 1 },
-        },
-        sessionOpt
-      ),
-    ]);
-  }
+  await applyUserUpdates({ game, calc, updateUsers, session });
 
   return { applied: true, alreadyRated: false, game: updatedGame };
+}
+
+async function persistRatingChangesStandalone({
+  game,
+  calc,
+  at,
+  updateUsers,
+}) {
+  const prevRatingBefore = {
+    w: game.ratingBefore?.w ?? null,
+    b: game.ratingBefore?.b ?? null,
+  };
+
+  const updatedGame = await Game.findOneAndUpdate(
+    {
+      _id: game._id,
+      status: 'FINISHED',
+      rated: true,
+      'ratingDelta.w': null,
+      'ratingDelta.b': null,
+    },
+    {
+      $set: {
+        ratingBefore: calc.ratingBefore,
+        ratingDelta: calc.ratingDelta,
+      },
+    },
+    { returnDocument: 'after' }
+  );
+
+  if (!updatedGame) {
+    return { applied: false, alreadyRated: true };
+  }
+
+  const category = game.timeControl.category;
+  const insertedHistoryIds = [];
+  const historyRows = [
+    {
+      userId: game.white,
+      category,
+      rating: calc.ratingAfter.w,
+      gameId: game._id,
+      at,
+    },
+    {
+      userId: game.black,
+      category,
+      rating: calc.ratingAfter.b,
+      gameId: game._id,
+      at,
+    },
+  ];
+
+  try {
+    for (const row of historyRows) {
+      const res = await RatingHistory.updateOne(
+        { gameId: row.gameId, userId: row.userId },
+        { $setOnInsert: row },
+        { upsert: true }
+      );
+      if (res?.upsertedId) {
+        insertedHistoryIds.push(res.upsertedId);
+      }
+    }
+
+    await applyUserUpdates({ game, calc, updateUsers, session: null });
+    return { applied: true, alreadyRated: false, game: updatedGame };
+  } catch (writeErr) {
+    try {
+      const rb = writeErr?._ratingRollbackState;
+      const UserModel = mongoose.models.User;
+      if (rb && UserModel) {
+        if (rb.blackUpdated) {
+          await UserModel.updateOne(
+            { _id: game.black },
+            {
+              $set: { [`ratings.${category}`]: calc.ratingBefore.b },
+              $inc: { [`stats.${category}.${rb.bOutcome}`]: -1 },
+            }
+          );
+        }
+        if (rb.whiteUpdated) {
+          await UserModel.updateOne(
+            { _id: game.white },
+            {
+              $set: { [`ratings.${category}`]: calc.ratingBefore.w },
+              $inc: { [`stats.${category}.${rb.wOutcome}`]: -1 },
+            }
+          );
+        }
+      }
+
+      if (insertedHistoryIds.length > 0) {
+        await RatingHistory.deleteMany({ _id: { $in: insertedHistoryIds } });
+      }
+
+      await Game.updateOne(
+        { _id: game._id },
+        {
+          $set: {
+            ratingBefore: prevRatingBefore,
+            ratingDelta: { w: null, b: null },
+          },
+        }
+      );
+    } catch (rollbackErr) {
+      const partialErr = new GameServiceError(
+        'RATING_PARTIAL_WRITE',
+        `Failed to persist ratings and rollback failed: ${writeErr.message} (rollback error: ${rollbackErr.message})`,
+        500
+      );
+      partialErr.cause = writeErr;
+      partialErr.rolledBack = false;
+      throw partialErr;
+    }
+
+    const failedErr = new GameServiceError(
+      'RATING_PERSISTENCE_FAILED',
+      `Failed to persist ratings; changes rolled back so retry is safe: ${writeErr.message}`,
+      500
+    );
+    failedErr.cause = writeErr;
+    failedErr.rolledBack = true;
+    throw failedErr;
+  }
 }
 
 /**
  * Applies Elo rating updates and records RatingHistory entries for an eligible
  * finished rated game. Safe to call multiple times on the same gameId.
+ * Requires either a registered Mongoose User model or an updateUsers handler
+ * before making any database writes. Uses a MongoDB transaction on replica sets
+ * and falls back on standalone mongod with per-game locking and rollback.
  */
 export async function applyGameRatings(
   gameId,
   { ratings, updateUsers, k = ELO_K, at = new Date() } = {}
 ) {
   const id = normalizeObjectId(gameId, 'gameId');
-  const game = await Game.findById(id);
-  if (!game) {
-    throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
-  }
 
-  if (hasRecordedRatingDelta(game)) {
-    return {
-      applied: false,
-      alreadyRated: true,
-      reason: 'ALREADY_RATED',
-      ratingBefore: { w: game.ratingBefore.w, b: game.ratingBefore.b },
-      ratingDelta: { w: game.ratingDelta.w, b: game.ratingDelta.b },
-    };
-  }
+  return withRatingLock(id, async () => {
+    const game = await Game.findById(id);
+    if (!game) {
+      throw new GameServiceError('GAME_NOT_FOUND', 'Game not found', 404);
+    }
 
-  const eligibility = isGameEligibleForRating(game);
-  if (!eligibility.eligible) {
-    return {
-      applied: false,
-      alreadyRated: false,
-      reason: eligibility.reason,
-    };
-  }
+    if (hasRecordedRatingDelta(game)) {
+      return {
+        applied: false,
+        alreadyRated: true,
+        reason: 'ALREADY_RATED',
+        ratingBefore: { w: game.ratingBefore.w, b: game.ratingBefore.b },
+        ratingDelta: { w: game.ratingDelta.w, b: game.ratingDelta.b },
+      };
+    }
 
-  const startRatings = await resolveStartingRatings(game, ratings, null);
-  const calc = calculateMatchRatings({
-    whiteRating: startRatings.w,
-    blackRating: startRatings.b,
-    result: game.result,
-    k,
-  });
+    const eligibility = isGameEligibleForRating(game);
+    if (!eligibility.eligible) {
+      return {
+        applied: false,
+        alreadyRated: false,
+        reason: eligibility.reason,
+      };
+    }
 
-  let outcome;
-  const session = await mongoose.startSession();
-  try {
-    let txResult;
-    await session.withTransaction(async () => {
-      txResult = await persistRatingChanges({
+    if (typeof updateUsers !== 'function' && !mongoose.models.User) {
+      throw new GameServiceError(
+        'USER_MODEL_UNAVAILABLE',
+        'Cannot apply ratings: User model is not registered and no updateUsers handler was provided',
+        503
+      );
+    }
+
+    const startRatings = await resolveStartingRatings(game, ratings, null);
+    const calc = calculateMatchRatings({
+      whiteRating: startRatings.w,
+      blackRating: startRatings.b,
+      result: game.result,
+      k,
+    });
+
+    let outcome;
+    const session = await mongoose.startSession();
+    try {
+      let txResult;
+      await session.withTransaction(async () => {
+        txResult = await persistRatingChangesInTransaction({
+          game,
+          calc,
+          at,
+          updateUsers,
+          session,
+        });
+      });
+      outcome = txResult;
+    } catch (err) {
+      if (!isStandaloneTransactionError(err)) {
+        throw err;
+      }
+      outcome = await persistRatingChangesStandalone({
         game,
         calc,
         at,
         updateUsers,
-        session,
       });
-    });
-    outcome = txResult;
-  } catch (err) {
-    if (!isStandaloneTransactionError(err)) {
-      throw err;
+    } finally {
+      await session.endSession();
     }
-    outcome = await persistRatingChanges({
-      game,
-      calc,
-      at,
-      updateUsers,
-      session: null,
-    });
-  } finally {
-    await session.endSession();
-  }
 
-  if (!outcome.applied) {
-    const latest = await Game.findById(id);
+    if (!outcome.applied) {
+      const latest = await Game.findById(id);
+      return {
+        applied: false,
+        alreadyRated: true,
+        reason: 'ALREADY_RATED',
+        ratingBefore: { w: latest?.ratingBefore?.w ?? null, b: latest?.ratingBefore?.b ?? null },
+        ratingDelta: { w: latest?.ratingDelta?.w ?? null, b: latest?.ratingDelta?.b ?? null },
+      };
+    }
+
     return {
-      applied: false,
-      alreadyRated: true,
-      reason: 'ALREADY_RATED',
-      ratingBefore: { w: latest?.ratingBefore?.w ?? null, b: latest?.ratingBefore?.b ?? null },
-      ratingDelta: { w: latest?.ratingDelta?.w ?? null, b: latest?.ratingDelta?.b ?? null },
+      applied: true,
+      alreadyRated: false,
+      category: game.timeControl.category,
+      ratingBefore: calc.ratingBefore,
+      ratingAfter: calc.ratingAfter,
+      ratingDelta: calc.ratingDelta,
     };
-  }
-
-  return {
-    applied: true,
-    alreadyRated: false,
-    category: game.timeControl.category,
-    ratingBefore: calc.ratingBefore,
-    ratingAfter: calc.ratingAfter,
-    ratingDelta: calc.ratingDelta,
-  };
+  });
 }
 
 /**

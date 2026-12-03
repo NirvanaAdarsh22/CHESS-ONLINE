@@ -208,3 +208,151 @@ test('applyGameRatings does not apply ratings to ineligible games', async () => 
   const historyCount = await RatingHistory.countDocuments({ gameId: casual._id });
   assert.equal(historyCount, 0);
 });
+
+test('applyGameRatings fails before writes if User model and updateUsers are unavailable, then succeeds on retry', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  const game = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    rated: true,
+    ratingBefore: { w: 1200, b: 1260 },
+    initialStatus: 'ACTIVE',
+  });
+  createdGameIds.push(game._id);
+  await finishGame(game._id, { result: '1-0', endReason: 'CHECKMATE' });
+
+  // First call before User model / updateUsers exists
+  await assert.rejects(
+    () => applyGameRatings(game._id),
+    (err) => err instanceof GameServiceError && err.code === 'USER_MODEL_UNAVAILABLE' && err.statusCode === 503
+  );
+
+  const untouched = await Game.findById(game._id);
+  assert.equal(untouched.ratingDelta.w, null);
+  assert.equal(untouched.ratingDelta.b, null);
+  assert.equal(await RatingHistory.countDocuments({ gameId: game._id }), 0);
+
+  // Retry once updateUsers becomes available
+  let credited = null;
+  const retry = await applyGameRatings(game._id, {
+    updateUsers: async (payload) => {
+      credited = payload;
+    },
+  });
+  assert.equal(retry.applied, true);
+  assert.deepEqual(retry.ratingAfter, { w: 1219, b: 1241 });
+  assert.equal(credited.white.ratingAfter, 1219);
+  assert.equal(credited.black.ratingAfter, 1241);
+  assert.equal(await RatingHistory.countDocuments({ gameId: game._id }), 2);
+});
+
+test('applyGameRatings rolls back standalone partial writes on failure so retries stay safe', async () => {
+  const whiteId = new mongoose.Types.ObjectId();
+  const blackId = new mongoose.Types.ObjectId();
+
+  const game = await createGame({
+    white: whiteId,
+    black: blackId,
+    timeControl: '3+2',
+    rated: true,
+    ratingBefore: { w: 1200, b: 1260 },
+    initialStatus: 'ACTIVE',
+  });
+  createdGameIds.push(game._id);
+  await finishGame(game._id, { result: '1-0', endReason: 'CHECKMATE' });
+
+  // Simulate updateUsers failing after Game + RatingHistory writes in standalone mode
+  await assert.rejects(
+    () =>
+      applyGameRatings(game._id, {
+        updateUsers: async () => {
+          throw new Error('simulated user write error');
+        },
+      }),
+    (err) =>
+      err instanceof GameServiceError &&
+      err.code === 'RATING_PERSISTENCE_FAILED' &&
+      err.rolledBack === true
+  );
+
+  const afterRollback = await Game.findById(game._id);
+  assert.deepEqual(afterRollback.ratingBefore.toObject(), { w: 1200, b: 1260 });
+  assert.equal(afterRollback.ratingDelta.w, null);
+  assert.equal(afterRollback.ratingDelta.b, null);
+  assert.equal(await RatingHistory.countDocuments({ gameId: game._id }), 0);
+
+  // Also test partial failure between white and black UserModel updates
+  const userSchema = new mongoose.Schema({
+    ratings: {
+      bullet: { type: Number, default: 1200 },
+      blitz: { type: Number, default: 1200 },
+      rapid: { type: Number, default: 1200 },
+    },
+    stats: {
+      blitz: {
+        wins: { type: Number, default: 0 },
+        losses: { type: Number, default: 0 },
+        draws: { type: Number, default: 0 },
+      },
+    },
+  });
+  const TestUser = mongoose.models.User || mongoose.model('User', userSchema);
+  await TestUser.create([
+    { _id: whiteId, ratings: { blitz: 1200 }, stats: { blitz: { wins: 0, losses: 0, draws: 0 } } },
+    { _id: blackId, ratings: { blitz: 1260 }, stats: { blitz: { wins: 0, losses: 0, draws: 0 } } },
+  ]);
+
+  const origUpdateOne = TestUser.updateOne.bind(TestUser);
+  let updateCallCount = 0;
+  TestUser.updateOne = async (...args) => {
+    updateCallCount += 1;
+    if (updateCallCount === 2) {
+      throw new Error('simulated second user update failure');
+    }
+    return origUpdateOne(...args);
+  };
+
+  try {
+    await assert.rejects(
+      () => applyGameRatings(game._id),
+      (err) =>
+        err instanceof GameServiceError &&
+        err.code === 'RATING_PERSISTENCE_FAILED' &&
+        err.rolledBack === true
+    );
+
+    // White user update and Game/RatingHistory must all be reverted
+    const whiteAfterFail = await TestUser.findById(whiteId);
+    assert.equal(whiteAfterFail.ratings.blitz, 1200);
+    assert.equal(whiteAfterFail.stats.blitz.wins, 0);
+    assert.equal(await RatingHistory.countDocuments({ gameId: game._id }), 0);
+    const gameAfterFail = await Game.findById(game._id);
+    assert.equal(gameAfterFail.ratingDelta.w, null);
+
+    // Restore normal User.updateOne and retry -> succeeds cleanly once
+    TestUser.updateOne = origUpdateOne;
+    const retryRes = await applyGameRatings(game._id);
+    assert.equal(retryRes.applied, true);
+    assert.deepEqual(retryRes.ratingAfter, { w: 1219, b: 1241 });
+
+    const whiteFinal = await TestUser.findById(whiteId);
+    const blackFinal = await TestUser.findById(blackId);
+    assert.equal(whiteFinal.ratings.blitz, 1219);
+    assert.equal(whiteFinal.stats.blitz.wins, 1);
+    assert.equal(blackFinal.ratings.blitz, 1241);
+    assert.equal(blackFinal.stats.blitz.losses, 1);
+    assert.equal(await RatingHistory.countDocuments({ gameId: game._id }), 2);
+
+    // Second retry is an idempotent no-op
+    const secondRetry = await applyGameRatings(game._id);
+    assert.equal(secondRetry.applied, false);
+    assert.equal(secondRetry.alreadyRated, true);
+  } finally {
+    TestUser.updateOne = origUpdateOne;
+    await TestUser.deleteMany({ _id: { $in: [whiteId, blackId] } });
+    mongoose.deleteModel('User');
+  }
+});
