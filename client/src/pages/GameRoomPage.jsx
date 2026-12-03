@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { ChessPiece } from '../components/ChessPiece.jsx';
+import { LiveGameView } from '../components/LiveGameView.jsx';
 import { PlayerPanel } from '../components/PlayerPanel.jsx';
 import {
   boardMapFromChess,
@@ -73,6 +74,29 @@ function pairMoveHistory(history) {
 }
 
 export function GameRoomPage({
+  gameId,
+  selectedControl = '3+2',
+  health,
+  healthError,
+  socketStatus,
+  onBackToLobby,
+}) {
+  if (gameId) {
+    return <LiveGameView gameId={gameId} onBackToLobby={onBackToLobby} />;
+  }
+
+  return (
+    <LocalPracticeGameRoom
+      selectedControl={selectedControl}
+      health={health}
+      healthError={healthError}
+      socketStatus={socketStatus}
+      onBackToLobby={onBackToLobby}
+    />
+  );
+}
+
+function LocalPracticeGameRoom({
   selectedControl = '3+2',
   health,
   healthError,

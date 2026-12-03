@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { emitWithAck, socket } from '../lib/socket.js';
 
 const TIME_CONTROLS = [
   { id: '1+0', label: '1+0', category: 'Bullet', description: '1 min · No increment' },
@@ -22,6 +23,9 @@ export function LobbyPage({
   const [rated, setRated] = useState(true);
   const [isSearching, setIsSearching] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [queueBand, setQueueBand] = useState(null);
+  const [queueError, setQueueError] = useState('');
+  const [aiOffer, setAiOffer] = useState(null);
 
   useEffect(() => {
     if (!isSearching) {
@@ -36,14 +40,64 @@ export function LobbyPage({
     return () => window.clearInterval(timerId);
   }, [isSearching]);
 
+  useEffect(() => {
+    const onMatchFound = (payload) => {
+      setIsSearching(false);
+      setAiOffer(null);
+      setQueueError('');
+      if (payload?.gameId) {
+        onNavigate?.(`/game/${payload.gameId}`);
+      }
+    };
+
+    const onAiOffer = (payload) => {
+      setAiOffer(payload ?? { timeControl: selectedControl });
+    };
+
+    socket.on('match:found', onMatchFound);
+    socket.on('queue:ai-offer', onAiOffer);
+    return () => {
+      socket.off('match:found', onMatchFound);
+      socket.off('queue:ai-offer', onAiOffer);
+    };
+  }, [onNavigate, selectedControl]);
+
   const activeControl = TIME_CONTROLS.find((tc) => tc.id === selectedControl) ?? TIME_CONTROLS[1];
 
-  const handleStartSearch = () => {
+  const handleStartSearch = async () => {
+    setQueueError('');
+    setAiOffer(null);
+    const res = await emitWithAck('queue:join', {
+      timeControl: selectedControl,
+      rated,
+    });
+
+    if (!res.success) {
+      const code = res.error?.code;
+      if (code === 'UNAUTHORIZED') {
+        setQueueError(
+          'Authentication required for matchmaking. Set a dev JWT token in localStorage or sign in first.',
+        );
+      } else {
+        setQueueError(res.error?.message || 'Unable to join matchmaking queue.');
+      }
+      return;
+    }
+
+    if (res.data?.status === 'MATCHED' && res.data?.gameId) {
+      onNavigate?.(`/game/${res.data.gameId}`);
+      return;
+    }
+
+    setQueueBand(res.data?.ratingBand ?? 100);
     setIsSearching(true);
   };
 
-  const handleCancelSearch = () => {
+  const handleCancelSearch = async () => {
+    await emitWithAck('queue:leave', {});
     setIsSearching(false);
+    setQueueBand(null);
+    setAiOffer(null);
   };
 
   return (
@@ -56,7 +110,7 @@ export function LobbyPage({
               Play Chess Online
             </h1>
             <p className="page-subtitle">
-              Choose a time control to enter the matchmaking queue.
+              Choose a time control to enter the realtime matchmaking queue.
             </p>
           </div>
 
@@ -105,6 +159,12 @@ export function LobbyPage({
         </div>
 
         <div className="match-actions">
+          {queueError && (
+            <div className="game-status-banner is-check" role="alert">
+              {queueError}
+            </div>
+          )}
+
           {!isSearching ? (
             <>
               <button
@@ -115,7 +175,7 @@ export function LobbyPage({
                 Find {activeControl.label} {rated ? 'Rated' : 'Casual'} Match
               </button>
               <p className="sim-note">
-                Frontend simulation only — not connected to live backend matchmaking yet.
+                Connected to Socket.io <code>queue:join</code> matchmaking (requires JWT token in <code>localStorage.token</code>).
               </p>
             </>
           ) : (
@@ -124,11 +184,11 @@ export function LobbyPage({
                 <span className="spinner" aria-hidden="true" />
                 <div>
                   <p className="search-title">
-                    Simulated matchmaking ({activeControl.label} · {activeControl.category} ·{' '}
+                    Searching for opponent ({activeControl.label} · {activeControl.category} ·{' '}
                     {rated ? 'Rated' : 'Casual'})
                   </p>
                   <p className="search-meta">
-                    Frontend simulation ({elapsedSeconds}s) — not connected to real matchmaking.
+                    Elapsed: {elapsedSeconds}s · Rating band ±{queueBand ?? 100}
                   </p>
                 </div>
               </div>
@@ -139,6 +199,22 @@ export function LobbyPage({
                 onClick={handleCancelSearch}
               >
                 Cancel
+              </button>
+            </div>
+          )}
+
+          {aiOffer && isSearching && (
+            <div className="search-banner" role="status">
+              <p className="search-title">Still waiting — Play AI instead?</p>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={async () => {
+                  await handleCancelSearch();
+                  onNavigate?.('/ai');
+                }}
+              >
+                Play AI Instead
               </button>
             </div>
           )}
@@ -199,9 +275,9 @@ export function LobbyPage({
             <button
               type="button"
               className="secondary-btn"
-              onClick={() => onNavigate?.('/admin')}
+              onClick={() => onNavigate?.('/dev')}
             >
-              Admin
+              Stockfish /dev
             </button>
           </div>
         </section>

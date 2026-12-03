@@ -1,11 +1,36 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Chess } from 'chess.js';
 import { ChessBoard } from '../components/ChessBoard.jsx';
 import { IntegrationNotice } from '../components/IntegrationNotice.jsx';
+import { LiveGameView } from '../components/LiveGameView.jsx';
 import { boardMapFromChess } from '../lib/chessHelpers.js';
 
-export function WatchPage({ onBackToLobby }) {
+export function WatchPage({ gameId, onBackToLobby }) {
+  const [joinId, setJoinId] = useState('');
+  const [activeId, setActiveId] = useState(gameId ?? '');
   const previewBoard = useMemo(() => boardMapFromChess(new Chess()), []);
+
+  const resolvedId = gameId || activeId;
+  if (resolvedId) {
+    return (
+      <LiveGameView
+        gameId={resolvedId}
+        spectatorOnly
+        onBackToLobby={() => {
+          setActiveId('');
+          onBackToLobby();
+        }}
+      />
+    );
+  }
+
+  const handleWatchSubmit = (event) => {
+    event.preventDefault();
+    const trimmed = joinId.trim();
+    if (trimmed) {
+      setActiveId(trimmed);
+    }
+  };
 
   return (
     <div className="game-layout">
@@ -36,17 +61,29 @@ export function WatchPage({ onBackToLobby }) {
           </div>
 
           <IntegrationNotice
-            title="Live Games Feed & Spectate Room Pending"
-            endpoint="GET /api/v1/games/live & Socket.io room game:<gameId>"
-            details="Spectators receive read-only board and clock updates with no move or chat actions. Backend live-games endpoint and game rooms are not implemented yet."
+            title="Socket Spectator Room Ready (Live List REST Pending)"
+            endpoint="Socket: game:join { gameId } | REST: GET /api/v1/games/live"
+            details="Guests can spectate any active game by Game ID via /watch/:gameId. The live-games directory REST endpoint is not mounted on the backend yet."
           />
 
-          <div className="empty-box">
-            <p className="empty-title">No live games available</p>
-            <p className="empty-desc">
-              Live matches will appear here once backend matchmaking and game rooms are connected.
-            </p>
-          </div>
+          <form className="form-stack" onSubmit={handleWatchSubmit}>
+            <label className="field-label" htmlFor="watch-game-id">
+              Join Live Game by ID
+            </label>
+            <div className="password-row">
+              <input
+                id="watch-game-id"
+                type="text"
+                className="text-input"
+                placeholder="Enter gameId..."
+                value={joinId}
+                onChange={(e) => setJoinId(e.target.value)}
+              />
+              <button type="submit" className="secondary-btn">
+                Watch
+              </button>
+            </div>
+          </form>
         </section>
       </aside>
     </div>

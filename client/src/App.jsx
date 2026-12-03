@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './lib/api.js';
-import { socket } from './lib/socket.js';
+import { connectSocketWithAuth, socket } from './lib/socket.js';
 import { Navbar } from './components/Navbar.jsx';
 import { LobbyPage } from './pages/LobbyPage.jsx';
 import { GameRoomPage } from './pages/GameRoomPage.jsx';
@@ -25,25 +25,32 @@ const STATIC_ROUTES = new Set([
   '/challenge',
   '/login',
   '/signup',
-  '/register',
   '/admin',
   '/dev',
 ]);
 
-function normalizePath(pathname) {
+function parseRoute(pathname) {
   const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-  if (clean === '/register') return '/signup';
-  if (STATIC_ROUTES.has(clean)) return clean;
-  if (clean.startsWith('/game/')) return '/game';
-  if (clean.startsWith('/review/')) return '/review';
-  if (clean.startsWith('/watch/')) return '/watch';
-  if (clean.startsWith('/u/')) return '/profile';
-  return '/';
+  if (clean === '/register') return { route: '/signup', param: null, fullPath: '/signup' };
+  if (STATIC_ROUTES.has(clean)) return { route: clean, param: null, fullPath: clean };
+  if (clean.startsWith('/game/')) {
+    return { route: '/game', param: clean.slice(6), fullPath: clean };
+  }
+  if (clean.startsWith('/watch/')) {
+    return { route: '/watch', param: clean.slice(7), fullPath: clean };
+  }
+  if (clean.startsWith('/review/')) {
+    return { route: '/review', param: clean.slice(8), fullPath: clean };
+  }
+  if (clean.startsWith('/u/')) {
+    return { route: '/profile', param: clean.slice(3), fullPath: clean };
+  }
+  return { route: '/', param: null, fullPath: '/' };
 }
 
 function getConnectionBadge(health, healthError, socketStatus) {
-  if (healthError || socketStatus === 'error') {
-    return { tone: 'red', label: 'Offline' };
+  if (healthError || socketStatus === 'error' || socketStatus === 'unauthorized') {
+    return { tone: 'red', label: socketStatus === 'unauthorized' ? 'Auth Required' : 'Offline' };
   }
   if (health?.status === 'ok' && socketStatus.startsWith('connected')) {
     return { tone: 'green', label: 'Connected' };
@@ -52,14 +59,14 @@ function getConnectionBadge(health, healthError, socketStatus) {
 }
 
 export default function App() {
-  const [route, setRoute] = useState(() => normalizePath(window.location.pathname));
+  const [locationState, setLocationState] = useState(() => parseRoute(window.location.pathname));
   const [selectedControl, setSelectedControl] = useState('3+2');
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
 
   useEffect(() => {
-    const onPopState = () => setRoute(normalizePath(window.location.pathname));
+    const onPopState = () => setLocationState(parseRoute(window.location.pathname));
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -83,20 +90,20 @@ export default function App() {
       if (active) setSocketStatus('disconnected');
     };
     const onError = (err) => {
-      if (active) {
-        setSocketStatus(err?.data?.code === 'UNAUTHORIZED' ? 'unauthorized' : 'error');
+      if (!active) return;
+      if (err?.data?.code === 'UNAUTHORIZED') {
+        setSocketStatus('unauthorized');
+        setLocationState(parseRoute('/login'));
+        window.history.pushState({}, '', '/login');
+      } else {
+        setSocketStatus('error');
       }
     };
-
-    const token = localStorage.getItem('token');
-    if (token) {
-      socket.auth = { token };
-    }
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.on('connect_error', onError);
-    socket.connect();
+    connectSocketWithAuth();
 
     return () => {
       active = false;
@@ -108,21 +115,22 @@ export default function App() {
   }, []);
 
   const navigate = (nextPath) => {
-    const normalized = normalizePath(nextPath);
-    if (normalized !== window.location.pathname) {
-      window.history.pushState({}, '', normalized);
+    const parsed = parseRoute(nextPath);
+    if (parsed.fullPath !== window.location.pathname) {
+      window.history.pushState({}, '', parsed.fullPath);
     }
-    setRoute(normalized);
+    setLocationState(parsed);
   };
 
   const connectionBadge = getConnectionBadge(health, healthError, socketStatus);
   const goToLobby = () => navigate('/');
 
   const renderPage = () => {
-    switch (route) {
+    switch (locationState.route) {
       case '/game':
         return (
           <GameRoomPage
+            gameId={locationState.param}
             selectedControl={selectedControl}
             health={health}
             healthError={healthError}
@@ -135,7 +143,7 @@ export default function App() {
       case '/review':
         return <ReviewPage onBackToLobby={goToLobby} />;
       case '/watch':
-        return <WatchPage onBackToLobby={goToLobby} />;
+        return <WatchPage gameId={locationState.param} onBackToLobby={goToLobby} />;
       case '/profile':
         return <ProfilePage onBackToLobby={goToLobby} onNavigate={navigate} />;
       case '/leaderboard':
@@ -173,7 +181,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <Navbar
-        activeRoute={route}
+        activeRoute={locationState.route}
         onNavigate={navigate}
         connectionBadge={connectionBadge}
       />
