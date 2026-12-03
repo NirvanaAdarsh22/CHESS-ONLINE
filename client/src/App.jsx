@@ -1,211 +1,196 @@
 import { useEffect, useState } from 'react';
 import { api } from './lib/api.js';
-import { socket } from './lib/socket.js';
-import { stockfish } from './lib/stockfish.js';
-import { AI_LEVELS, getAiLevelConfig, getMoveForLevel } from './lib/aiLevels.js';
+import { connectSocketWithAuth, socket } from './lib/socket.js';
+import { Navbar } from './components/Navbar.jsx';
+import { LobbyPage } from './pages/LobbyPage.jsx';
+import { GameRoomPage } from './pages/GameRoomPage.jsx';
+import { AiGamePage } from './pages/AiGamePage.jsx';
+import { ReviewPage } from './pages/ReviewPage.jsx';
+import { WatchPage } from './pages/WatchPage.jsx';
+import { ProfilePage } from './pages/ProfilePage.jsx';
+import { LeaderboardPage } from './pages/LeaderboardPage.jsx';
+import { ChallengePage } from './pages/ChallengePage.jsx';
+import { AuthPage } from './pages/AuthPage.jsx';
+import { AdminPage } from './pages/AdminPage.jsx';
+import { DevStockfishPage } from './pages/DevStockfishPage.jsx';
 
-const DEFAULT_TEST_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const STATIC_ROUTES = new Set([
+  '/',
+  '/game',
+  '/ai',
+  '/review',
+  '/watch',
+  '/profile',
+  '/leaderboard',
+  '/challenge',
+  '/login',
+  '/signup',
+  '/admin',
+  '/dev',
+]);
 
-// Foundation page: shows that the client can reach the API, socket, and Stockfish worker.
-// Replace with real routes/pages as features are built.
+function parseRoute(pathname) {
+  const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  if (clean === '/register') return { route: '/signup', param: null, fullPath: '/signup' };
+  if (STATIC_ROUTES.has(clean)) return { route: clean, param: null, fullPath: clean };
+  if (clean.startsWith('/game/')) {
+    return { route: '/game', param: clean.slice(6), fullPath: clean };
+  }
+  if (clean.startsWith('/watch/')) {
+    return { route: '/watch', param: clean.slice(7), fullPath: clean };
+  }
+  if (clean.startsWith('/review/')) {
+    return { route: '/review', param: clean.slice(8), fullPath: clean };
+  }
+  if (clean.startsWith('/u/')) {
+    return { route: '/profile', param: clean.slice(3), fullPath: clean };
+  }
+  return { route: '/', param: null, fullPath: '/' };
+}
+
+function getConnectionBadge(health, healthError, socketStatus) {
+  if (healthError || socketStatus === 'error' || socketStatus === 'unauthorized') {
+    return { tone: 'red', label: socketStatus === 'unauthorized' ? 'Auth Required' : 'Offline' };
+  }
+  if (health?.status === 'ok' && socketStatus.startsWith('connected')) {
+    return { tone: 'green', label: 'Connected' };
+  }
+  return { tone: 'amber', label: 'Connecting' };
+}
+
 export default function App() {
+  const [locationState, setLocationState] = useState(() => parseRoute(window.location.pathname));
+  const [selectedControl, setSelectedControl] = useState('3+2');
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
 
-  const [engineStatus, setEngineStatus] = useState(stockfish.status);
-  const [engineError, setEngineError] = useState('');
-  const [fen, setFen] = useState(DEFAULT_TEST_FEN);
-  const [depth, setDepth] = useState(12);
-  const [selectedLevel, setSelectedLevel] = useState(4);
-  const [liveInfo, setLiveInfo] = useState(null);
-  const [engineResult, setEngineResult] = useState(null);
-  const [uiClicks, setUiClicks] = useState(0);
-
-  const selectedLevelConfig = getAiLevelConfig(selectedLevel);
+  useEffect(() => {
+    const onPopState = () => setLocationState(parseRoute(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
-    api('/health').then(setHealth).catch((err) => setHealthError(err.message));
+    let active = true;
+    api('/health')
+      .then((data) => {
+        if (active) setHealth(data);
+      })
+      .catch((err) => {
+        if (active) setHealthError(err.message);
+      });
 
     const onConnect = () => {
-      socket.emit('ping:test', (res) => setSocketStatus(res?.pong ? 'connected (pong ok)' : 'connected'));
+      socket.emit('ping:test', (res) => {
+        if (active) setSocketStatus(res?.pong ? 'connected (pong ok)' : 'connected');
+      });
     };
-    const onDisconnect = () => setSocketStatus('disconnected');
-    const onError = () => setSocketStatus('error');
+    const onDisconnect = () => {
+      if (active) setSocketStatus('disconnected');
+    };
+    const onError = (err) => {
+      if (!active) return;
+      if (err?.data?.code === 'UNAUTHORIZED') {
+        setSocketStatus('unauthorized');
+        setLocationState(parseRoute('/login'));
+        window.history.pushState({}, '', '/login');
+      } else {
+        setSocketStatus('error');
+      }
+    };
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.on('connect_error', onError);
-    socket.connect();
-
-    const unsubscribeEngine = stockfish.onStatusChange((status, err) => {
-      setEngineStatus(status);
-      if (err) setEngineError(err);
-    });
-
-    stockfish.init().catch((err) => {
-      setEngineError(err.message);
-    });
+    connectSocketWithAuth();
 
     return () => {
+      active = false;
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
       socket.off('connect_error', onError);
       socket.disconnect();
-      unsubscribeEngine();
     };
   }, []);
 
-  async function handleAnalyze() {
-    setEngineError('');
-    setEngineResult(null);
-    setLiveInfo(null);
-    try {
-      const result = await stockfish.getBestMove(fen, {
-        depth: Number(depth) || 12,
-        onInfo: (info) => setLiveInfo(info),
-      });
-      setEngineResult(result);
-    } catch (err) {
-      setEngineError(err.message);
+  const navigate = (nextPath) => {
+    const parsed = parseRoute(nextPath);
+    if (parsed.fullPath !== window.location.pathname) {
+      window.history.pushState({}, '', parsed.fullPath);
     }
-  }
+    setLocationState(parsed);
+  };
 
-  async function handleAnalyzeByLevel() {
-    setEngineError('');
-    setEngineResult(null);
-    setLiveInfo(null);
-    try {
-      const result = await getMoveForLevel(fen, selectedLevel, {
-        onInfo: (info) => setLiveInfo(info),
-      });
-      setEngineResult(result);
-    } catch (err) {
-      setEngineError(err.message);
+  const connectionBadge = getConnectionBadge(health, healthError, socketStatus);
+  const goToLobby = () => navigate('/');
+
+  const renderPage = () => {
+    switch (locationState.route) {
+      case '/game':
+        return (
+          <GameRoomPage
+            gameId={locationState.param}
+            selectedControl={selectedControl}
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+            onBackToLobby={goToLobby}
+          />
+        );
+      case '/ai':
+        return <AiGamePage onBackToLobby={goToLobby} />;
+      case '/review':
+        return <ReviewPage onBackToLobby={goToLobby} />;
+      case '/watch':
+        return <WatchPage gameId={locationState.param} onBackToLobby={goToLobby} />;
+      case '/profile':
+        return <ProfilePage onBackToLobby={goToLobby} onNavigate={navigate} />;
+      case '/leaderboard':
+        return <LeaderboardPage onBackToLobby={goToLobby} />;
+      case '/challenge':
+        return <ChallengePage onBackToLobby={goToLobby} />;
+      case '/login':
+        return <AuthPage mode="login" onNavigate={navigate} onBackToLobby={goToLobby} />;
+      case '/signup':
+        return <AuthPage mode="signup" onNavigate={navigate} onBackToLobby={goToLobby} />;
+      case '/admin':
+        return <AdminPage onBackToLobby={goToLobby} />;
+      case '/dev':
+        return (
+          <DevStockfishPage
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+          />
+        );
+      default:
+        return (
+          <LobbyPage
+            selectedControl={selectedControl}
+            onSelectControl={setSelectedControl}
+            onNavigate={navigate}
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+          />
+        );
     }
-  }
-
-  function handleStop() {
-    stockfish.stop().catch((err) => setEngineError(err.message));
-  }
-
-  const formatScore = (score) => {
-    if (!score) return '-';
-    if (score.type === 'mate') return `#${score.value}`;
-    return `${(score.value / 100).toFixed(2)} pawns`;
   };
 
   return (
-    <main className="container">
-      <h1>Chess Arena</h1>
-      <p>Project foundation: connection check</p>
-      <ul className="status">
-        <li>
-          API: {health ? health.status : healthError ? `error: ${healthError}` : 'checking...'}
-        </li>
-        <li>Database: {health ? health.db : '-'}</li>
-        <li>Socket: {socketStatus}</li>
-        <li>Stockfish worker: {engineStatus}</li>
-      </ul>
+    <div className="app-shell">
+      <Navbar
+        activeRoute={locationState.route}
+        onNavigate={navigate}
+        connectionBadge={connectionBadge}
+      />
 
-      <section className="engine-check">
-        <h2>Stockfish Worker Check</h2>
-        <label className="field">
-          <span>FEN</span>
-          <input
-            type="text"
-            value={fen}
-            onChange={(e) => setFen(e.target.value)}
-            aria-label="Test FEN"
-          />
-        </label>
-        <div className="controls">
-          <label className="level-field">
-            <span>AI Level</span>
-            <select
-              aria-label="AI Level"
-              value={selectedLevel}
-              onChange={(e) => setSelectedLevel(Number(e.target.value))}
-            >
-              {AI_LEVELS.map((cfg) => (
-                <option key={cfg.level} value={cfg.level}>
-                  Level {cfg.level} ({cfg.name})
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            onClick={handleAnalyzeByLevel}
-            disabled={engineStatus === 'loading' || engineStatus === 'thinking'}
-          >
-            {engineStatus === 'thinking' ? 'Thinking...' : `Get Move (Level ${selectedLevel})`}
-          </button>
-          <label className="depth-field">
-            <span>Depth</span>
-            <input
-              type="number"
-              min={1}
-              max={18}
-              value={depth}
-              onChange={(e) => setDepth(Number(e.target.value))}
-            />
-          </label>
-          <button
-            type="button"
-            onClick={handleAnalyze}
-            disabled={engineStatus === 'loading' || engineStatus === 'thinking'}
-          >
-            {engineStatus === 'thinking' ? 'Thinking...' : 'Get Best Move'}
-          </button>
-          <button
-            type="button"
-            onClick={handleStop}
-            disabled={engineStatus !== 'thinking'}
-          >
-            Stop
-          </button>
-          <button type="button" onClick={() => setUiClicks((c) => c + 1)}>
-            UI Check ({uiClicks})
-          </button>
-        </div>
+      <main className="main-content">{renderPage()}</main>
 
-        <p className="muted">
-          Selected level: Level {selectedLevelConfig.level} — {selectedLevelConfig.name} (Skill{' '}
-          {selectedLevelConfig.skillLevel},{' '}
-          {selectedLevelConfig.searchLimit.type === 'movetime'
-            ? `${selectedLevelConfig.searchLimit.value} ms`
-            : `depth ${selectedLevelConfig.searchLimit.value}`}
-          )
-        </p>
-
-        {engineError && <p className="error-text">Error: {engineError}</p>}
-
-        {engineStatus === 'thinking' && liveInfo && (
-          <p className="muted">
-            Searching depth {liveInfo.depth ?? '-'} · eval {formatScore(liveInfo.score)}
-          </p>
-        )}
-
-        {engineResult && (
-          <ul className="status">
-            {engineResult.level != null && (
-              <li>
-                AI Level: {engineResult.level} ({engineResult.levelName}) — Skill{' '}
-                {engineResult.appliedConfig.skillLevel},{' '}
-                {engineResult.appliedConfig.searchLimit.type === 'movetime'
-                  ? `movetime ${engineResult.appliedConfig.searchLimit.value} ms`
-                  : `depth ${engineResult.appliedConfig.searchLimit.value}`}
-              </li>
-            )}
-            <li>Best move: {engineResult.bestMove ?? '(none)'}</li>
-            <li>Ponder: {engineResult.ponder ?? '-'}</li>
-            <li>Evaluation (side to move): {formatScore(engineResult.evaluation)}</li>
-            <li>Depth: {engineResult.depth ?? '-'}</li>
-            <li>PV: {engineResult.pv?.join(' ') || '-'}</li>
-          </ul>
-        )}
-      </section>
-    </main>
+      <footer className="footer-bar">
+        Chess Arena · Frontend Experience
+      </footer>
+    </div>
   );
 }
