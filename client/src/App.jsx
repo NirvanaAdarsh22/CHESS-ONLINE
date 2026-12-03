@@ -12,6 +12,7 @@ import { LeaderboardPage } from './pages/LeaderboardPage.jsx';
 import { ChallengePage } from './pages/ChallengePage.jsx';
 import { AuthPage } from './pages/AuthPage.jsx';
 import { AdminPage } from './pages/AdminPage.jsx';
+import { DevStockfishPage } from './pages/DevStockfishPage.jsx';
 
 const STATIC_ROUTES = new Set([
   '/',
@@ -24,11 +25,14 @@ const STATIC_ROUTES = new Set([
   '/challenge',
   '/login',
   '/signup',
+  '/register',
   '/admin',
+  '/dev',
 ]);
 
 function normalizePath(pathname) {
   const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  if (clean === '/register') return '/signup';
   if (STATIC_ROUTES.has(clean)) return clean;
   if (clean.startsWith('/game/')) return '/game';
   if (clean.startsWith('/review/')) return '/review';
@@ -78,9 +82,16 @@ export default function App() {
     const onDisconnect = () => {
       if (active) setSocketStatus('disconnected');
     };
-    const onError = () => {
-      if (active) setSocketStatus('error');
+    const onError = (err) => {
+      if (active) {
+        setSocketStatus(err?.data?.code === 'UNAUTHORIZED' ? 'unauthorized' : 'error');
+      }
     };
+
+    const token = localStorage.getItem('token');
+    if (token) {
+      socket.auth = { token };
+    }
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
@@ -137,6 +148,14 @@ export default function App() {
         return <AuthPage mode="signup" onNavigate={navigate} onBackToLobby={goToLobby} />;
       case '/admin':
         return <AdminPage onBackToLobby={goToLobby} />;
+      case '/dev':
+        return (
+          <DevStockfishPage
+            health={health}
+            healthError={healthError}
+            socketStatus={socketStatus}
+          />
+        );
       default:
         return (
           <LobbyPage
